@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mi librería</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<meta name="theme-color" content="#1f4fa8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6f3;color:#17181c;font-family:system-ui,sans-serif}
+main{max-width:900px;margin:0 auto;padding:calc(16px + env(safe-area-inset-top)) 16px calc(90px + env(safe-area-inset-bottom))}
+h1{font-size:26px;margin:8px 0 14px}h2{font-size:17px;margin:18px 0 8px}
+a{color:#1f4fa8;text-decoration:none}
+button,input,select{font:inherit;min-height:44px;border-radius:10px;border:1px solid #9a9ca3;padding:0 12px;background:#fff;color:inherit;max-width:100%}
+button{border-color:#1f4fa8;color:#1f4fa8;cursor:pointer}
+button.on,button.main{background:#1f4fa8;color:#fff}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.card{display:flex;gap:14px;background:#fff;border-radius:12px;padding:12px;margin-bottom:10px;color:#17181c}
+.thumb{width:62px;height:92px;border-radius:6px;background:#31577f;object-fit:cover;flex:none}
+.small{font-size:14px;color:#52545c}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:10px}
+.vol{border:0;background:none;padding:0;color:#17181c;font-size:12px}
+.cover{aspect-ratio:2/3;border-radius:8px;border:3px solid #9a9ca3;display:flex;align-items:center;justify-content:center;font-size:22px;overflow:hidden;background:#fff;margin-bottom:4px}
+.cover img{width:100%;height:100%;object-fit:cover}
+.missing img{filter:grayscale(1);opacity:.45}
+.have .cover{border-color:#1f4fa8}.sel .cover{border-color:#d9822b}
+.panel{background:#fff;border-radius:12px;padding:12px;margin:12px 0}
+nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #ddd;display:flex;justify-content:space-around;padding-bottom:env(safe-area-inset-bottom)}
+nav a{padding:16px}
+#menu{position:absolute;top:calc(12px + env(safe-area-inset-top));right:max(16px,calc((100% - 900px)/2 + 16px));z-index:2}
+#menu>button{width:44px;padding:0;font-size:22px}
+#bubble{position:absolute;right:0;top:54px;min-width:170px;background:#fff;border:1px solid #9a9ca3;border-radius:12px;box-shadow:0 6px 24px #0003;padding:6px}
+#bubble::before{content:"";position:absolute;top:-7px;right:15px;width:12px;height:12px;background:#fff;border:solid #9a9ca3;border-width:1px 0 0 1px;transform:rotate(45deg)}
+#bubble a,#bubble button{position:relative;display:block;width:100%;text-align:left;border:0;background:none;color:#17181c;padding:11px 12px;min-height:44px}
+h1{padding-right:56px}
+#msg{background:#fde8e8;color:#8a1c1c;padding:10px 16px;position:sticky;top:0;display:none}
+</style>
+</head>
+<body>
+<div id="msg" role="alert"></div>
+<div id="menu" hidden><button id="gear" aria-label="Menú" aria-expanded="false" aria-controls="bubble">⚙</button>
+<div id="bubble" hidden><a href="#/ajustes">Ajustes</a><button data-act="logout">Salir</button></div></div>
+<main id="app">Cargando…</main>
+<nav id="nav" hidden><a href="#/salidas">Salidas</a><a href="#/libreria">Librería</a><a href="#/buscar">Buscar</a></nav>
+<script src="config.js"></script>
+<script>
+const BASE = CONFIG.url.trim().replace(/\/(rest\/v1)?\/?$/, "");
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const norm = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+let session = JSON.parse(localStorage.getItem("session") || "null");
+let sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
+
+function fail(e) { $("msg").textContent = e.message || e; $("msg").style.display = "block"; }
+function keep(s) { session = s; s ? localStorage.setItem("session", JSON.stringify(s)) : localStorage.removeItem("session"); }
+
+async function token(grant, body) {
+  const r = await fetch(`${BASE}/auth/v1/token?grant_type=${grant}`, {method: "POST", headers: {apikey: CONFIG.key, "Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const d = await r.json();
+  if (!r.ok) throw Object.assign(new Error(d.error_description || d.msg || "No se pudo entrar"), {status: r.status});
+  keep({access: d.access_token, refresh: d.refresh_token, user: d.user.id, expires: Date.now() + (d.expires_in - 60) * 1000});
+}
+
+async function call(path, {method = "GET", body, type = "application/json", prefer} = {}) {
+  if (Date.now() > session.expires) {
+    try { await token("refresh_token", {refresh_token: session.refresh}); }
+    catch (e) { if (e.status === 400 || e.status === 401) { keep(null); render(); } throw e; }
+  }
+  const headers = {apikey: CONFIG.key, Authorization: "Bearer " + session.access};
+  if (body) headers["Content-Type"] = type;
+  if (prefer) headers.Prefer = prefer;
+  const r = await fetch(BASE + path, {method, headers, body: body && type === "application/json" ? JSON.stringify(body) : body});
+  const text = await r.text();
+  if (!r.ok) {
+    let why = ""; try { why = JSON.parse(text).message; } catch {}
+    throw new Error(why || `Error ${r.status}: ${text.slice(0, 200)}`);
+  }
+  return text ? JSON.parse(text) : null;
+}
+
+async function all(table, order = "id") {
+  let rows = [], page;
+  do { page = await call(`/rest/v1/${table}?select=*&order=${order}&limit=1000&offset=${rows.length}`); rows = rows.concat(page); } while (page.length === 1000);
+  return rows;
+}
+const add = async (table, body) => (await call(`/rest/v1/${table}`, {method: "POST", body, prefer: "return=representation"}))[0];
+const change = (table, id, body) => call(`/rest/v1/${table}?id=eq.${id}`, {method: "PATCH", body});
+
+async function load() {
+  const [series, volumes, tags, marks, types, languages, publishers] = await Promise.all(
+    ["series", "volumes", "tags", "marks", "types", "languages", "publishers"].map(t => all(t)));
+  db = {series, volumes, tags, marks, types, languages, publishers};
+  const paths = volumes.map(v => v.photo_path).filter(Boolean);
+  if (paths.length) await sign(paths);
+}
+async function sign(paths) {
+  const list = await call("/storage/v1/object/sign/portadas", {method: "POST", body: {expiresIn: 86400, paths}});
+  list.forEach(x => { if (x.signedURL) photos[x.path] = BASE + "/storage/v1" + x.signedURL; });
+}
+
+const nameOf = (list, id) => db[list].find(x => x.id === id)?.name || "";
+const special = v => /edici[oó]n (especial|limitada|coleccionista)|\((especial|limitada|coleccionista)/i.test(v.title || "");
+const volsOf = id => db.volumes.filter(v => v.series_id === id).sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || special(a) - special(b));
+const cover = v => (v.photo_path && photos[v.photo_path]) || (/^https:\/\//.test(v.cover_url || "") ? v.cover_url : "");
+const thumb = src => src ? `<img class="thumb" src="${esc(src)}" alt="" loading="lazy">` : `<div class="thumb"></div>`;
+const marked = (tag, field, id) => db.marks.some(m => m.tag_id === tag && m[field] === id);
+const tagsOfSeries = s => db.tags.filter(t => marked(t.id, "series_id", s.id) || volsOf(s.id).some(v => marked(t.id, "volume_id", v.id)));
+const chip = (label, on, act, data) => `<button class="${on ? "on" : ""}" aria-pressed="${on}" data-act="${act}" ${data}>${esc(label)}</button>`;
+const newBox = (table, label) => `<form class="row" data-new="${table}"><input name="name" placeholder="${label}" aria-label="${label}" required><button>Añadir</button></form>`;
+const date = v => v.release_date ? (v.date_status === "prevista" ? "Previsto" : new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {day: "numeric", month: "long"})) : "Sin fecha";
+
+function seriesCard(s, extra = "") {
+  const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length;
+  const img = cover(vols.find(v => cover(v)) || {});
+  return `<div class="card"><a href="#/serie/${s.id}">${thumb(img)}</a><div><a href="#/serie/${s.id}"><strong>${esc(s.title)}</strong></a>
+    <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length} tomos</div>
+    <div class="small">${esc(tagsOfSeries(s).map(t => t.name).join(" · "))}</div>${extra}</div></div>`;
+}
+
+const rpc = name => call(`/rest/v1/rpc/${name}`, {method: "POST", body: {}});
+async function loadSync() {
+  try {
+    const [runs, settings] = await Promise.all([rpc("sync_status"), all("settings")]);
+    const before = sync?.runs?.[0];
+    sync = {runs, settings: settings[0]};
+    // Al terminar una actualización se recargan los datos.
+    if (before?.status === "en curso" && runs[0]?.status !== "en curso") await load();
+  } catch (e) { sync = {error: e.message}; }
+}
+async function refreshSync() {
+  clearTimeout(poll);
+  await loadSync();
+  if (location.hash === "#/ajustes" && session) {
+    // No redibujar mientras se está escribiendo una etiqueta.
+    if (!document.activeElement?.matches("#app input, #app select")) render();
+    if (sync.runs?.[0]?.status === "en curso") poll = setTimeout(refreshSync, 8000);
+  }
+}
+
+const when = d => new Date(d).toLocaleString("es-ES", {day: "numeric", month: "long", hour: "2-digit", minute: "2-digit"});
+const hours = Array.from({length: 96}, (_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String(i % 4 * 15).padStart(2, "0")}`);
+
+function updates() {
+  if (!sync) return "<p>Cargando…</p>";
+  if (sync.error) return `<p class="small">No disponible: ${esc(sync.error)}</p>`;
+  const {runs, settings} = sync, last = runs[0], busy = last?.status === "en curso";
+  const times = settings.run_times.map(t => t.slice(0, 5));
+  const done = runs.filter(r => r.status === "ok" && r.billed_minutes).slice(0, 10);
+  const each = done.length ? done.reduce((a, r) => a + r.billed_minutes, 0) / done.length : 2;
+  const max = Math.min(4, Math.floor(1500 / (30 * each)));
+  const now = new Date();
+  const used = runs.filter(r => new Date(r.started_at).getMonth() === now.getMonth() && new Date(r.started_at).getFullYear() === now.getFullYear())
+    .reduce((a, r) => a + (r.billed_minutes || 0), 0);
+  const state = !last ? "Todavía no hay ninguna."
+    : busy ? `En marcha desde el ${when(last.started_at)}…`
+    : last.status === "ok" ? `Última: ${when(last.started_at)} · ${last.new_items} nuevos, ${last.changed_items} cambiados`
+    : `Falló el ${when(last.started_at)}. ${last.detail || "Mira el detalle en GitHub, pestaña Actions."}`;
+  const select = (t, i) => `<div class="row"><select data-act="time" data-i="${i}" aria-label="Hora ${i + 1}">${(hours.includes(t) ? hours : [t, ...hours]).map(h => `<option ${h === t ? "selected" : ""}>${h}</option>`).join("")}</select>
+    ${times.length > 1 ? `<button data-act="deltime" data-i="${i}">Quitar</button>` : ""}</div>`;
+  return `<div class="panel"><p role="status">${esc(state)}</p>
+    <button class="main" data-act="updatenow" ${busy ? "disabled" : ""}>${busy ? "Actualizando…" : "Actualizar ahora"}</button>
+    <p><strong>Horas programadas</strong> (${times.length} al día)</p>${times.map(select).join("")}
+    ${times.length < 4 ? `<button data-act="addtime">Añadir otra hora</button>` : ""}
+    <p class="small">Cada actualización gasta unos ${each.toFixed(1).replace(".", ",")} minutos${done.length ? "" : " (estimado)"}. Máximo recomendado: ${max} al día.<br>
+    Con tus horas: ${Math.round(times.length * 30 * each)} de 1500 minutos al mes. Gastados este mes desde la app y el lector: ${used}.</p>
+    ${times.length > max ? `<p class="small"><strong>Tienes más horas de las recomendadas.</strong></p>` : ""}</div>`;
+}
+
+async function saveTimes(times) {
+  await change("settings", 1, {run_times: times});
+  sync.settings.run_times = times;
+}
+
+const views = {
+  libreria() {
+    const n = sel.type.length + sel.lang.length + sel.tag.length;
+    const list = db.series.filter(s => s.in_library
+      && (!sel.type.length || sel.type.includes(s.type_id))
+      && (!sel.lang.length || volsOf(s.id).some(v => sel.lang.includes(v.language_id)))
+      && sel.tag.every(t => tagsOfSeries(s).some(x => x.id === t)))
+      .sort((a, b) => a.title.localeCompare(b.title, "es"));
+    const group = (title, key, items, table, label) => `<strong>${title}</strong><div class="row">${items.map(x => chip(x.name, sel[key].includes(x.id), "filter", `data-key="${key}" data-id="${x.id}"`)).join("")}</div>${table ? newBox(table, label) : ""}`;
+    return `<h1>Mi librería</h1><div class="row"><button data-act="filters">Filtros${n ? ` (${n})` : ""}</button><button data-act="reload">Recargar</button></div>
+      ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types, "types", "Nuevo tipo")}${group("Idioma", "lang", db.languages, "languages", "Nuevo idioma")}${group("Etiquetas", "tag", db.tags)}</div>` : ""}
+      ${list.map(s => seriesCard(s)).join("") || `<p>${n ? "Nada con estos filtros." : "Aún no tienes series. Añádelas desde Buscar."}</p>`}`;
+  },
+
+  serie(id) {
+    const s = db.series.find(x => x.id === id);
+    if (!s) return "<p>No encontrado.</p>";
+    const vols = volsOf(id);
+    const v = vols.find(x => x.id === current) || vols[0];
+    const tagRow = (field, target) => `<div class="row">${db.tags.map(t => chip(t.name, marked(t.id, field, target), "mark", `data-id="${t.id}" data-field="${field}" data-target="${target}"`)).join("")}</div>`;
+    return `<a href="#/libreria">‹ Mi librería</a><h1>${esc(s.title)}</h1>
+      <div class="small">${esc([s.author, nameOf("publishers", s.publisher_id)].filter(Boolean).join(" · "))}</div>
+      <div class="row">${chip(s.in_library ? "En mi librería" : "Añadir a mi librería", s.in_library, "library", `data-id="${s.id}"`)}
+      <select data-act="type" data-id="${s.id}" aria-label="Tipo">${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
+      ${vols.some(x => x.number != null) ? `<form class="row" data-upto="${s.id}"><label for="upto">Tengo hasta el tomo</label>
+      <select id="upto" name="n">${[...new Set(vols.filter(x => x.number != null).map(x => x.number))].map(n => `<option>${esc(n)}</option>`).join("")}</select><button>Marcar</button></form>` : ""}
+      <strong>Etiquetas de la serie</strong>${tagRow("series_id", s.id)}
+      <div class="grid">${vols.map(x => `<button class="vol ${x.owned ? "have" : "missing"} ${x === v ? "sel" : ""}" data-act="pick" data-id="${x.id}">
+        <div class="cover">${cover(x) ? `<img src="${esc(cover(x))}" alt="" loading="lazy">` : esc(x.number ?? "★")}</div>${x.number != null ? "Tomo " + esc(x.number) : "Único"}${special(x) ? " especial" : ""} · ${x.owned ? "Tengo" : "Falta"}</button>`).join("")}</div>
+      ${v ? `<div class="panel" id="detail"><h2>${esc(v.title || "Tomo")}</h2>
+        <div class="small">${date(v)}${v.date_status === "prevista" && v.release_date ? " en " + new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {month: "long", year: "numeric"}) : ""}${v.price ? " · " + Number(v.price).toFixed(2) + " €" : ""}${v.isbn ? " · ISBN " + esc(v.isbn) : ""}</div>
+        <p>${esc(v.synopsis || s.synopsis || "")}</p>
+        <div class="row">${chip(v.owned ? "Lo tengo" : "Marcar que lo tengo", v.owned, "own", `data-id="${v.id}"`)}
+        <select data-act="lang" data-id="${v.id}" aria-label="Idioma">${db.languages.map(l => `<option value="${l.id}" ${l.id === v.language_id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select></div>
+        <strong>Etiquetas del tomo</strong>${tagRow("volume_id", v.id)}
+        <label>Poner mi foto de portada<br><input type="file" accept="image/*" data-act="photo" data-id="${v.id}"></label>
+        ${v.photo_path ? `<div class="row"><button data-act="nophoto" data-id="${v.id}">Quitar mi foto</button></div>` : ""}</div>` : ""}`;
+  },
+
+  salidas() {
+    const now = new Date(), pad = n => String(n).padStart(2, "0");
+    const month = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`, today = `${month}-${pad(now.getDate())}`;
+    const list = db.volumes.filter(v => v.release_date && v.release_date >= (v.date_status === "prevista" ? month + "-01" : today))
+      .filter(v => allReleases || db.series.find(s => s.id === v.series_id)?.in_library)
+      .sort((a, b) => a.release_date.localeCompare(b.release_date) || String(a.title).localeCompare(String(b.title), "es"));
+    let last = "", html = "";
+    for (const v of list) {
+      const m = new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {month: "long", year: "numeric"});
+      if (m !== last) { html += `<h2>${m}</h2>`; last = m; }
+      html += `<a class="card" href="#/serie/${v.series_id}" data-act="goto" data-id="${v.id}">${thumb(cover(v))}<div><strong>${esc(v.title)}</strong><div class="small">${date(v)}</div></div></a>`;
+    }
+    return `<h1>Próximas salidas</h1><div class="row">${chip("Mis series", !allReleases, "mine", "")}${chip("Todas", allReleases, "everything", "")}</div>${html || "<p>No hay salidas anunciadas.</p>"}`;
+  },
+
+  buscar() {
+    return `<h1>Buscar</h1><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%"><div id="results">${results()}</div>`;
+  },
+
+  ajustes() {
+    return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
+      ${db.tags.map(t => `<div class="card" style="justify-content:space-between;align-items:center"><strong>${esc(t.name)}</strong>${chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`)}</div>`).join("")}
+      <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`;
+  }
+};
+
+function results() {
+  const q = norm(query.trim());
+  const list = db.series.filter(s => !q || norm(s.title + " " + (s.author || "")).includes(q) || volsOf(s.id).some(v => v.isbn?.includes(q.replace(/-/g, ""))))
+    .sort((a, b) => a.title.localeCompare(b.title, "es")).slice(0, 40);
+  return `<p class="small">${q ? "" : "Primeras 40 series"}</p>` + (list.map(s => seriesCard(s, s.in_library ? `<div class="small">Ya en tu librería</div>` : `<button data-act="library" data-id="${s.id}">Añadir a mi librería</button>`)).join("") || "<p>Sin resultados.</p>");
+}
+
+function menu(open) { $("bubble").hidden = !open; $("gear").setAttribute("aria-expanded", open); }
+
+function render() {
+  $("nav").hidden = !session || !db;
+  $("menu").hidden = !session || !db;
+  menu(false);
+  if (!session) {
+    $("app").innerHTML = `<h1>Mi librería</h1><form id="login"><div class="row"><input name="email" type="email" placeholder="Correo" aria-label="Correo" required></div><div class="row"><input name="password" type="password" placeholder="Contraseña" aria-label="Contraseña" required></div><button class="main">Entrar</button></form>`;
+    return;
+  }
+  if (!db) return;
+  const [, view = "libreria", id] = location.hash.split("/");
+  $("app").innerHTML = (views[view] || views.libreria)(Number(id));
+}
+
+async function start() {
+  try {
+    if (session) {
+      await load();
+      if (!(await all("members", "user_id")).some(m => m.user_id === session.user)) throw new Error("Tu usuario no está dado de alta en la librería.");
+    }
+    render();
+  } catch (e) { fail(e); if (session) $("app").innerHTML = `<button data-act="retry">Reintentar</button> <button data-act="logout">Salir</button>`; }
+}
+
+async function toggleLibrary(id) {
+  const s = db.series.find(x => x.id === id);
+  await change("series", id, {in_library: !s.in_library}); s.in_library = !s.in_library;
+}
+
+const actions = {
+  filters: () => { showFilters = !showFilters; },
+  filter: el => { const k = el.dataset.key, id = +el.dataset.id; sel[k] = sel[k].includes(id) ? sel[k].filter(x => x !== id) : [...sel[k], id]; },
+  reload: load, retry: start,
+  logout: () => { keep(null); db = null; },
+  pick: el => { current = +el.dataset.id; },
+  mine: () => { allReleases = false; }, everything: () => { allReleases = true; },
+  library: el => toggleLibrary(+el.dataset.id),
+  async updatenow() { await rpc("update_now"); await refreshSync(); },
+  addtime: () => {
+    const times = sync.settings.run_times.map(t => t.slice(0, 5));
+    return saveTimes([...times, ["06:00", "14:00", "20:00", "10:00"].find(t => !times.includes(t))]);
+  },
+  deltime: el => saveTimes(sync.settings.run_times.filter((_, i) => i !== +el.dataset.i)),
+  async own(el) {
+    const v = db.volumes.find(x => x.id === +el.dataset.id);
+    await change("volumes", v.id, {owned: !v.owned}); v.owned = !v.owned;
+    if (v.owned && !db.series.find(s => s.id === v.series_id).in_library) await toggleLibrary(v.series_id);
+  },
+  async mark(el) {
+    const tag = +el.dataset.id, field = el.dataset.field, target = +el.dataset.target;
+    if (marked(tag, field, target)) await call(`/rest/v1/marks?tag_id=eq.${tag}&${field}=eq.${target}`, {method: "DELETE"});
+    else await add("marks", {tag_id: tag, [field]: target});
+    db.marks = await all("marks");
+  },
+  async share(el) {
+    const t = db.tags.find(x => x.id === +el.dataset.id);
+    await change("tags", t.id, {shared: !t.shared}); t.shared = !t.shared; db.marks = await all("marks");
+  },
+  async nophoto(el) {
+    const v = db.volumes.find(x => x.id === +el.dataset.id), path = v.photo_path;
+    await change("volumes", v.id, {photo_path: null}); v.photo_path = null;
+    await call(`/storage/v1/object/portadas/${path}`, {method: "DELETE"});
+  }
+};
+
+// Las ediciones especiales no se marcan solas: se eligen a mano.
+async function ownUpTo(id, n) {
+  const list = volsOf(id).filter(v => v.number != null && v.number <= n && !v.owned && !special(v));
+  if (!list.length || !confirm(`¿Marcar como "Tengo" ${list.length} tomos, hasta el ${n}?`)) return;
+  await call(`/rest/v1/volumes?id=in.(${list.map(v => v.id).join(",")})`, {method: "PATCH", body: {owned: true}});
+  list.forEach(v => v.owned = true);
+  if (!db.series.find(s => s.id === id).in_library) await toggleLibrary(id);
+}
+
+async function upload(input) {
+  const v = db.volumes.find(x => x.id === +input.dataset.id), file = input.files[0];
+  if (!file) return;
+  const img = await createImageBitmap(file, {imageOrientation: "from-image"});
+  const k = Math.min(1, 700 / Math.max(img.width, img.height));
+  const c = document.createElement("canvas"); c.width = img.width * k; c.height = img.height * k;
+  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.8));
+  const path = `tomo-${v.id}-${Date.now()}.jpg`, old = v.photo_path;
+  await call(`/storage/v1/object/portadas/${path}`, {method: "POST", body: blob, type: "image/jpeg"});
+  await change("volumes", v.id, {photo_path: path}); v.photo_path = path;
+  await sign([path]);
+  if (old) await call(`/storage/v1/object/portadas/${old}`, {method: "DELETE"});
+}
+
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu(false); });
+document.addEventListener("click", async e => {
+  if (e.target.closest("#gear")) { menu($("bubble").hidden); return; }
+  if (!e.target.closest("#bubble") || e.target.closest("a")) menu(false);
+  const el = e.target.closest("[data-act]");
+  if (!el) return;
+  if (el.dataset.act === "goto") { current = +el.dataset.id; return; }
+  if (el.tagName !== "BUTTON") return;
+  $("msg").style.display = "none"; el.disabled = true;
+  try { await actions[el.dataset.act](el); render(); } catch (err) { fail(err); el.disabled = false; }
+});
+document.addEventListener("change", async e => {
+  const el = e.target, act = el.dataset.act;
+  if (!act) return;
+  try {
+    if (act === "photo") await upload(el);
+    if (act === "time") await saveTimes(sync.settings.run_times.map((t, i) => i === +el.dataset.i ? el.value : t));
+    if (act === "type") { await change("series", +el.dataset.id, {type_id: +el.value}); db.series.find(s => s.id === +el.dataset.id).type_id = +el.value; }
+    if (act === "lang") { await change("volumes", +el.dataset.id, {language_id: +el.value}); db.volumes.find(v => v.id === +el.dataset.id).language_id = +el.value; }
+    render();
+  } catch (err) { fail(err); }
+});
+document.addEventListener("input", e => { if (e.target.id === "q") { query = e.target.value; $("results").innerHTML = results(); } });
+document.addEventListener("submit", async e => {
+  e.preventDefault(); $("msg").style.display = "none";
+  const form = e.target, data = Object.fromEntries(new FormData(form));
+  try {
+    if (form.id === "login") { await token("password", data); await start(); return; }
+    if (form.dataset.upto) { await ownUpTo(+form.dataset.upto, +data.n); render(); return; }
+    const table = form.dataset.new, name = data.name.trim();
+    if (!name || db[table].some(x => norm(x.name) === norm(name))) return;
+    db[table].push(await add(table, table === "tags" ? {name, shared: data.shared === "true"} : {name}));
+    render();
+  } catch (err) { fail(err); }
+});
+addEventListener("hashchange", () => { scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
+start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
+</script>
+</body>
+</html>
