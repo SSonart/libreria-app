@@ -51,7 +51,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const norm = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 let session = JSON.parse(localStorage.getItem("session") || "null");
-let db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
+let sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
 
 function fail(e) { $("msg").textContent = e.message || e; $("msg").style.display = "block"; }
 function keep(s) { session = s; s ? localStorage.setItem("session", JSON.stringify(s)) : localStorage.removeItem("session"); }
@@ -73,7 +73,10 @@ async function call(path, {method = "GET", body, type = "application/json", pref
   if (prefer) headers.Prefer = prefer;
   const r = await fetch(BASE + path, {method, headers, body: body && type === "application/json" ? JSON.stringify(body) : body});
   const text = await r.text();
-  if (!r.ok) throw new Error(`Error ${r.status}: ${text.slice(0, 200)}`);
+  if (!r.ok) {
+    let why = ""; try { why = JSON.parse(text).message; } catch {}
+    throw new Error(why || `Error ${r.status}: ${text.slice(0, 200)}`);
+  }
   return text ? JSON.parse(text) : null;
 }
 
@@ -113,6 +116,60 @@ function seriesCard(s, extra = "") {
   return `<div class="card"><a href="#/serie/${s.id}">${thumb(img)}</a><div><a href="#/serie/${s.id}"><strong>${esc(s.title)}</strong></a>
     <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length} tomos</div>
     <div class="small">${esc(tagsOfSeries(s).map(t => t.name).join(" · "))}</div>${extra}</div></div>`;
+}
+
+const rpc = name => call(`/rest/v1/rpc/${name}`, {method: "POST", body: {}});
+async function loadSync() {
+  try {
+    const [runs, settings] = await Promise.all([rpc("sync_status"), all("settings")]);
+    const before = sync?.runs?.[0];
+    sync = {runs, settings: settings[0]};
+    // Al terminar una actualización se recargan los datos.
+    if (before?.status === "en curso" && runs[0]?.status !== "en curso") await load();
+  } catch (e) { sync = {error: e.message}; }
+}
+async function refreshSync() {
+  clearTimeout(poll);
+  await loadSync();
+  if (location.hash === "#/ajustes" && session) {
+    // No redibujar mientras se está escribiendo una etiqueta.
+    if (!document.activeElement?.matches("#app input, #app select")) render();
+    if (sync.runs?.[0]?.status === "en curso") poll = setTimeout(refreshSync, 8000);
+  }
+}
+
+const when = d => new Date(d).toLocaleString("es-ES", {day: "numeric", month: "long", hour: "2-digit", minute: "2-digit"});
+const hours = Array.from({length: 96}, (_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String(i % 4 * 15).padStart(2, "0")}`);
+
+function updates() {
+  if (!sync) return "<p>Cargando…</p>";
+  if (sync.error) return `<p class="small">No disponible: ${esc(sync.error)}</p>`;
+  const {runs, settings} = sync, last = runs[0], busy = last?.status === "en curso";
+  const times = settings.run_times.map(t => t.slice(0, 5));
+  const done = runs.filter(r => r.status === "ok" && r.billed_minutes).slice(0, 10);
+  const each = done.length ? done.reduce((a, r) => a + r.billed_minutes, 0) / done.length : 2;
+  const max = Math.min(4, Math.floor(1500 / (30 * each)));
+  const now = new Date();
+  const used = runs.filter(r => new Date(r.started_at).getMonth() === now.getMonth() && new Date(r.started_at).getFullYear() === now.getFullYear())
+    .reduce((a, r) => a + (r.billed_minutes || 0), 0);
+  const state = !last ? "Todavía no hay ninguna."
+    : busy ? `En marcha desde el ${when(last.started_at)}…`
+    : last.status === "ok" ? `Última: ${when(last.started_at)} · ${last.new_items} nuevos, ${last.changed_items} cambiados`
+    : `Falló el ${when(last.started_at)}. ${last.detail || "Mira el detalle en GitHub, pestaña Actions."}`;
+  const select = (t, i) => `<div class="row"><select data-act="time" data-i="${i}" aria-label="Hora ${i + 1}">${(hours.includes(t) ? hours : [t, ...hours]).map(h => `<option ${h === t ? "selected" : ""}>${h}</option>`).join("")}</select>
+    ${times.length > 1 ? `<button data-act="deltime" data-i="${i}">Quitar</button>` : ""}</div>`;
+  return `<div class="panel"><p role="status">${esc(state)}</p>
+    <button class="main" data-act="updatenow" ${busy ? "disabled" : ""}>${busy ? "Actualizando…" : "Actualizar ahora"}</button>
+    <p><strong>Horas programadas</strong> (${times.length} al día)</p>${times.map(select).join("")}
+    ${times.length < 4 ? `<button data-act="addtime">Añadir otra hora</button>` : ""}
+    <p class="small">Cada actualización gasta unos ${each.toFixed(1).replace(".", ",")} minutos${done.length ? "" : " (estimado)"}. Máximo recomendado: ${max} al día.<br>
+    Con tus horas: ${Math.round(times.length * 30 * each)} de 1500 minutos al mes. Gastados este mes desde la app y el lector: ${used}.</p>
+    ${times.length > max ? `<p class="small"><strong>Tienes más horas de las recomendadas.</strong></p>` : ""}</div>`;
+}
+
+async function saveTimes(times) {
+  await change("settings", 1, {run_times: times});
+  sync.settings.run_times = times;
 }
 
 const views = {
@@ -172,7 +229,7 @@ const views = {
   },
 
   ajustes() {
-    return `<h1>Ajustes</h1><h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
+    return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
       ${db.tags.map(t => `<div class="card" style="justify-content:space-between;align-items:center"><strong>${esc(t.name)}</strong>${chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`)}</div>`).join("")}
       <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`;
   }
@@ -223,6 +280,12 @@ const actions = {
   pick: el => { current = +el.dataset.id; },
   mine: () => { allReleases = false; }, everything: () => { allReleases = true; },
   library: el => toggleLibrary(+el.dataset.id),
+  async updatenow() { await rpc("update_now"); await refreshSync(); },
+  addtime: () => {
+    const times = sync.settings.run_times.map(t => t.slice(0, 5));
+    return saveTimes([...times, ["06:00", "14:00", "20:00", "10:00"].find(t => !times.includes(t))]);
+  },
+  deltime: el => saveTimes(sync.settings.run_times.filter((_, i) => i !== +el.dataset.i)),
   async own(el) {
     const v = db.volumes.find(x => x.id === +el.dataset.id);
     await change("volumes", v.id, {owned: !v.owned}); v.owned = !v.owned;
@@ -276,6 +339,7 @@ document.addEventListener("change", async e => {
   if (!act) return;
   try {
     if (act === "photo") await upload(el);
+    if (act === "time") await saveTimes(sync.settings.run_times.map((t, i) => i === +el.dataset.i ? el.value : t));
     if (act === "type") { await change("series", +el.dataset.id, {type_id: +el.value}); db.series.find(s => s.id === +el.dataset.id).type_id = +el.value; }
     if (act === "lang") { await change("volumes", +el.dataset.id, {language_id: +el.value}); db.volumes.find(v => v.id === +el.dataset.id).language_id = +el.value; }
     render();
@@ -293,8 +357,8 @@ document.addEventListener("submit", async e => {
     render();
   } catch (err) { fail(err); }
 });
-addEventListener("hashchange", () => { scrollTo(0, 0); render(); });
-start();
+addEventListener("hashchange", () => { scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
+start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
 </script>
 </body>
 </html>
