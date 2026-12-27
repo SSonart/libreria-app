@@ -29,13 +29,21 @@ button.on,button.main{background:#1f4fa8;color:#fff}
 .panel{background:#fff;border-radius:12px;padding:12px;margin:12px 0}
 nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #ddd;display:flex;justify-content:space-around;padding-bottom:env(safe-area-inset-bottom)}
 nav a{padding:16px}
+#menu{position:absolute;top:calc(12px + env(safe-area-inset-top));right:max(16px,calc((100% - 900px)/2 + 16px));z-index:2}
+#menu>button{width:44px;padding:0;font-size:22px}
+#bubble{position:absolute;right:0;top:54px;min-width:170px;background:#fff;border:1px solid #9a9ca3;border-radius:12px;box-shadow:0 6px 24px #0003;padding:6px}
+#bubble::before{content:"";position:absolute;top:-7px;right:15px;width:12px;height:12px;background:#fff;border:solid #9a9ca3;border-width:1px 0 0 1px;transform:rotate(45deg)}
+#bubble a,#bubble button{position:relative;display:block;width:100%;text-align:left;border:0;background:none;color:#17181c;padding:11px 12px;min-height:44px}
+h1{padding-right:56px}
 #msg{background:#fde8e8;color:#8a1c1c;padding:10px 16px;position:sticky;top:0;display:none}
 </style>
 </head>
 <body>
 <div id="msg" role="alert"></div>
+<div id="menu" hidden><button id="gear" aria-label="Menú" aria-expanded="false" aria-controls="bubble">⚙</button>
+<div id="bubble" hidden><a href="#/ajustes">Ajustes</a><button data-act="logout">Salir</button></div></div>
 <main id="app">Cargando…</main>
-<nav id="nav" hidden><a href="#/salidas">Salidas</a><a href="#/libreria">Librería</a><a href="#/buscar">Buscar</a><a href="#/etiquetas">Etiquetas</a></nav>
+<nav id="nav" hidden><a href="#/salidas">Salidas</a><a href="#/libreria">Librería</a><a href="#/buscar">Buscar</a></nav>
 <script src="config.js"></script>
 <script>
 const BASE = CONFIG.url.trim().replace(/\/(rest\/v1)?\/?$/, "");
@@ -116,8 +124,8 @@ const views = {
       && sel.tag.every(t => tagsOfSeries(s).some(x => x.id === t)))
       .sort((a, b) => a.title.localeCompare(b.title, "es"));
     const group = (title, key, items, table, label) => `<strong>${title}</strong><div class="row">${items.map(x => chip(x.name, sel[key].includes(x.id), "filter", `data-key="${key}" data-id="${x.id}"`)).join("")}</div>${table ? newBox(table, label) : ""}`;
-    return `<h1>Mi librería</h1><div class="row"><button data-act="filters">Filtros${n ? ` (${n})` : ""}</button><button data-act="reload">Recargar</button><button data-act="logout">Salir</button></div>
-      ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types, "types", "Nuevo tipo")}${group("Idioma", "lang", db.languages, "languages", "Nuevo idioma")}${group("Etiquetas", "tag", db.tags)}<a href="#/etiquetas">Gestionar etiquetas ›</a></div>` : ""}
+    return `<h1>Mi librería</h1><div class="row"><button data-act="filters">Filtros${n ? ` (${n})` : ""}</button><button data-act="reload">Recargar</button></div>
+      ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types, "types", "Nuevo tipo")}${group("Idioma", "lang", db.languages, "languages", "Nuevo idioma")}${group("Etiquetas", "tag", db.tags)}</div>` : ""}
       ${list.map(s => seriesCard(s)).join("") || `<p>${n ? "Nada con estos filtros." : "Aún no tienes series. Añádelas desde Buscar."}</p>`}`;
   },
 
@@ -163,8 +171,8 @@ const views = {
     return `<h1>Buscar</h1><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%"><div id="results">${results()}</div>`;
   },
 
-  etiquetas() {
-    return `<h1>Etiquetas</h1><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
+  ajustes() {
+    return `<h1>Ajustes</h1><h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
       ${db.tags.map(t => `<div class="card" style="justify-content:space-between;align-items:center"><strong>${esc(t.name)}</strong>${chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`)}</div>`).join("")}
       <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`;
   }
@@ -177,8 +185,12 @@ function results() {
   return `<p class="small">${q ? "" : "Primeras 40 series"}</p>` + (list.map(s => seriesCard(s, s.in_library ? `<div class="small">Ya en tu librería</div>` : `<button data-act="library" data-id="${s.id}">Añadir a mi librería</button>`)).join("") || "<p>Sin resultados.</p>");
 }
 
+function menu(open) { $("bubble").hidden = !open; $("gear").setAttribute("aria-expanded", open); }
+
 function render() {
   $("nav").hidden = !session || !db;
+  $("menu").hidden = !session || !db;
+  menu(false);
   if (!session) {
     $("app").innerHTML = `<h1>Mi librería</h1><form id="login"><div class="row"><input name="email" type="email" placeholder="Correo" aria-label="Correo" required></div><div class="row"><input name="password" type="password" placeholder="Contraseña" aria-label="Contraseña" required></div><button class="main">Entrar</button></form>`;
     return;
@@ -248,7 +260,10 @@ async function upload(input) {
   if (old) await call(`/storage/v1/object/portadas/${old}`, {method: "DELETE"});
 }
 
+document.addEventListener("keydown", e => { if (e.key === "Escape") menu(false); });
 document.addEventListener("click", async e => {
+  if (e.target.closest("#gear")) { menu($("bubble").hidden); return; }
+  if (!e.target.closest("#bubble") || e.target.closest("a")) menu(false);
   const el = e.target.closest("[data-act]");
   if (!el) return;
   if (el.dataset.act === "goto") { current = +el.dataset.id; return; }
