@@ -243,11 +243,124 @@ async function saveFile(file) {
   if (file.name.endsWith(".json")) localStorage.setItem("lastBackup", new Date().toISOString());
 }
 
+// Restaurar: recupera lo que falte. Nunca borra ni desmarca nada.
+async function restore(file) {
+  let old;
+  try { old = JSON.parse(await file.text()); } catch {}
+  const lists = ["series", "volumes", "tags", "marks", "types", "languages", "publishers"];
+  if (!old || !lists.every(k => Array.isArray(old[k]))) throw new Error("Ese fichero no es una copia completa de la librería (.json).");
+  if (!confirm(`¿Restaurar la copia del ${old.fecha}? Se recuperará lo que falte. No se borra nada.`)) return;
+  await load();
+  const chunks = (list, n) => Array.from({length: Math.ceil(list.length / n)}, (_, i) => list.slice(i * n, (i + 1) * n));
+  const insert = async (table, rows) => {
+    const made = [];
+    for (const part of chunks(rows, 200)) made.push(...await call(`/rest/v1/${table}`, {method: "POST", body: part, prefer: "return=representation"}));
+    db[table].push(...made);
+    return made;
+  };
+  const setTrue = async (table, column, rows) => {
+    for (const part of chunks(rows.filter(r => !r[column]), 200)) {
+      await call(`/rest/v1/${table}?id=in.(${part.map(r => r.id).join(",")})`, {method: "PATCH", body: {[column]: true}});
+      part.forEach(r => r[column] = true);
+    }
+  };
+
+  // Tipos, idiomas y etiquetas se reconocen por su nombre.
+  const ids = {};
+  for (const table of ["types", "languages", "tags"]) {
+    ids[table] = new Map();
+    for (const x of old[table]) {
+      const now = db[table].find(y => norm(y.name) === norm(x.name))
+        || (await insert(table, [table === "tags" ? {name: x.name, shared: x.shared} : {name: x.name}]))[0];
+      ids[table].set(x.id, now.id);
+    }
+  }
+  const publisher = new Map(old.publishers.map(x => [x.id, db.publishers.find(y => y.name === x.name)?.id ?? null]));
+
+  // Series: por nombre (o nombre anterior) y, si no, por el ISBN de alguno de sus tomos.
+  const byName = new Map();
+  db.series.forEach(x => byName.set(x.publisher_id + "|" + norm(x.title), x));
+  db.series.forEach(x => (x.aliases || []).forEach(a => { const k = x.publisher_id + "|" + norm(a); if (!byName.has(k)) byName.set(k, x); }));
+  const byIsbn = new Map(db.volumes.filter(v => v.isbn).map(v => [v.isbn, v]));
+  const oldVols = new Map();
+  old.volumes.forEach(v => { if (!oldVols.has(v.series_id)) oldVols.set(v.series_id, []); oldVols.get(v.series_id).push(v); });
+  const series = new Map(), missing = [];
+  for (const x of old.series) {
+    const known = (oldVols.get(x.id) || []).map(v => byIsbn.get(v.isbn)).find(Boolean);
+    const now = byName.get(publisher.get(x.publisher_id) + "|" + norm(x.title)) || (known && db.series.find(y => y.id === known.series_id));
+    if (now) series.set(x.id, now); else missing.push(x);
+  }
+  const madeSeries = await insert("series", missing.map(x => ({
+    title: x.title, author: x.author ?? null, synopsis: x.synopsis ?? null, publisher_id: publisher.get(x.publisher_id),
+    type_id: ids.types.get(x.type_id) ?? null, default_language_id: ids.languages.get(x.default_language_id) ?? null,
+    in_library: !!x.in_library, aliases: x.aliases || []})));
+  missing.forEach((x, i) => series.set(x.id, madeSeries[i]));
+
+  // Tomos: por ISBN y, si no, por número dentro de su serie.
+  const inSeries = new Map();
+  db.volumes.forEach(v => { if (!inSeries.has(v.series_id)) inSeries.set(v.series_id, []); inSeries.get(v.series_id).push(v); });
+  const volumes = new Map(), lost = [], used = new Set();
+  for (const v of old.volumes) {
+    const target = series.get(v.series_id);
+    if (!target) continue;
+    const same = (inSeries.get(target.id) || []).filter(y => !used.has(y.id) && y.number === v.number && (!y.isbn || !v.isbn));
+    const now = (v.isbn && byIsbn.get(v.isbn)) || same.find(y => y.title === v.title) || same.find(y => special(y) === special(v));
+    if (now) { volumes.set(v.id, now); used.add(now.id); } else lost.push(v);
+  }
+  const madeVols = await insert("volumes", lost.map(v => ({
+    series_id: series.get(v.series_id).id, number: v.number ?? null, title: v.title ?? null, isbn: v.isbn || null,
+    language_id: ids.languages.get(v.language_id) ?? null, release_date: v.release_date ?? null, price: v.price ?? null,
+    cover_url: v.cover_url ?? null, source_url: v.source_url ?? null, synopsis: v.synopsis ?? null,
+    date_status: v.date_status || "confirmada", date_locked: !!v.date_locked, owned: !!v.owned})));
+  lost.forEach((v, i) => volumes.set(v.id, madeVols[i]));
+
+  // Lo tuyo: librería, "Tengo", tipo, idioma, nombres anteriores y fotos.
+  await setTrue("series", "in_library", old.series.filter(x => x.in_library && series.has(x.id)).map(x => series.get(x.id)));
+  await setTrue("volumes", "owned", old.volumes.filter(v => v.owned && volumes.has(v.id)).map(v => volumes.get(v.id)));
+  for (const x of old.series) {
+    const now = series.get(x.id), type = ids.types.get(x.type_id);
+    const aliases = [...new Set([...(now.aliases || []), ...(x.aliases || [])])];
+    const body = {};
+    if (x.in_library && type && type !== now.type_id) body.type_id = type;
+    if (aliases.length > (now.aliases || []).length) body.aliases = aliases;
+    if (Object.keys(body).length) { await change("series", now.id, body); Object.assign(now, body); }
+  }
+  let count = 0;
+  for (const v of old.volumes) {
+    const now = volumes.get(v.id);
+    if (!now) continue;
+    const language = ids.languages.get(v.language_id);
+    if (v.owned && language && language !== now.language_id) { await change("volumes", now.id, {language_id: language}); now.language_id = language; }
+    const data = old.fotos?.[v.photo_path];
+    if (data?.startsWith("data:image/") && !now.photo_path) {
+      const path = `tomo-${now.id}-${Date.now()}.jpg`;
+      await call(`/storage/v1/object/portadas/${path}`, {method: "POST", body: await (await fetch(data)).blob(), type: "image/jpeg"});
+      await change("volumes", now.id, {photo_path: path}); now.photo_path = path; count++;
+    }
+  }
+
+  // Etiquetas puestas: las compartidas y las tuyas (no las personales de la otra persona).
+  db.marks = await all("marks");
+  const has = new Set(db.marks.map(m => `${m.tag_id}|${m.series_id}|${m.volume_id}`)), marks = [];
+  for (const m of old.marks) {
+    const tag = db.tags.find(t => t.id === ids.tags.get(m.tag_id));
+    const s = m.series_id ? series.get(m.series_id)?.id : null, v = m.volume_id ? volumes.get(m.volume_id)?.id : null;
+    if (!tag || (!s && !v) || (!tag.shared && m.user_id !== session.user)) continue;
+    const k = `${tag.id}|${s}|${v}`;
+    if (!has.has(k)) { has.add(k); marks.push({tag_id: tag.id, series_id: s, volume_id: v}); }
+  }
+  await insert("marks", marks);
+  await load();
+  alert(`Copia restaurada. Recuperados: ${madeSeries.length} mangas, ${madeVols.length} tomos, ${marks.length} etiquetas y ${count} fotos.`);
+}
+
 function backupPanel() {
   const last = localStorage.getItem("lastBackup");
   return `<div class="panel"><p class="small">${last ? "Última copia guardada en este dispositivo: " + when(last) : "Aún no has guardado ninguna copia en este dispositivo."}</p>
     ${backup ? `<div class="row"><button class="main" data-act="savefull">Guardar copia completa</button><button data-act="savelist">Guardar lista para Excel</button></div>`
-      : `<button data-act="backup">Preparar copia</button>`}</div>`;
+      : `<button data-act="backup">Preparar copia</button>`}
+    <p><label><strong>Restaurar una copia</strong> (fichero .json)<br><input type="file" accept=".json,application/json" data-act="restore"></label></p>
+    <p class="small">Recupera lo que falte sin borrar nada.</p></div>`;
 }
 
 const views = {
@@ -432,6 +545,11 @@ document.addEventListener("change", async e => {
   if (!act) return;
   try {
     if (act === "photo") await upload(el);
+    if (act === "restore") {
+      if (!el.files[0]) return;
+      $("msg").style.display = "none"; el.disabled = true;
+      try { await restore(el.files[0]); } finally { el.disabled = false; el.value = ""; }
+    }
     if (act === "time") await saveTimes(sync.settings.run_times.map((t, i) => i === +el.dataset.i ? el.value : t));
     if (act === "type") { await change("series", +el.dataset.id, {type_id: +el.value}); db.series.find(s => s.id === +el.dataset.id).type_id = +el.value; }
     if (act === "lang") { await change("volumes", +el.dataset.id, {language_id: +el.value}); db.volumes.find(v => v.id === +el.dataset.id).language_id = +el.value; }
