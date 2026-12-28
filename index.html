@@ -259,10 +259,12 @@ async function restore(file) {
     return made;
   };
   const setTrue = async (table, column, rows) => {
-    for (const part of chunks(rows.filter(r => !r[column]), 200)) {
+    const off = [...new Set(rows.filter(r => !r[column]))];
+    for (const part of chunks(off, 200)) {
       await call(`/rest/v1/${table}?id=in.(${part.map(r => r.id).join(",")})`, {method: "PATCH", body: {[column]: true}});
       part.forEach(r => r[column] = true);
     }
+    return off.length;
   };
 
   // Tipos, idiomas y etiquetas se reconocen por su nombre.
@@ -315,8 +317,8 @@ async function restore(file) {
   lost.forEach((v, i) => volumes.set(v.id, madeVols[i]));
 
   // Lo tuyo: librería, "Tengo", tipo, idioma, nombres anteriores y fotos.
-  await setTrue("series", "in_library", old.series.filter(x => x.in_library && series.has(x.id)).map(x => series.get(x.id)));
-  await setTrue("volumes", "owned", old.volumes.filter(v => v.owned && volumes.has(v.id)).map(v => volumes.get(v.id)));
+  const shelved = await setTrue("series", "in_library", old.series.filter(x => x.in_library && series.has(x.id)).map(x => series.get(x.id)));
+  const owned = await setTrue("volumes", "owned", old.volumes.filter(v => v.owned && volumes.has(v.id)).map(v => volumes.get(v.id)));
   for (const x of old.series) {
     const now = series.get(x.id), type = ids.types.get(x.type_id);
     const aliases = [...new Set([...(now.aliases || []), ...(x.aliases || [])])];
@@ -351,7 +353,9 @@ async function restore(file) {
   }
   await insert("marks", marks);
   await load();
-  alert(`Copia restaurada. Recuperados: ${madeSeries.length} mangas, ${madeVols.length} tomos, ${marks.length} etiquetas y ${count} fotos.`);
+  const done = [[madeSeries.length, "mangas creados"], [madeVols.length, "tomos creados"], [shelved, "mangas devueltos a tu librería"],
+    [owned, 'tomos marcados otra vez como "Tengo"'], [marks.length, "etiquetas"], [count, "fotos"]].filter(x => x[0]);
+  alert(done.length ? "Copia restaurada. Recuperado:\n" + done.map(x => `• ${x[0]} ${x[1]}`).join("\n") : "No faltaba nada: todo lo de la copia ya estaba.");
 }
 
 function backupPanel() {
