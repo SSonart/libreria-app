@@ -51,7 +51,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const norm = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 let session = JSON.parse(localStorage.getItem("session") || "null");
-let sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
+let fix = false, sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
 
 function fail(e) { $("msg").textContent = e.message || e; $("msg").style.display = "block"; }
 function keep(s) { session = s; s ? localStorage.setItem("session", JSON.stringify(s)) : localStorage.removeItem("session"); }
@@ -173,6 +173,42 @@ async function saveTimes(times) {
   sync.settings.run_times = times;
 }
 
+function fixPanel(s, vols) {
+  const field = (id, label) => `<input name="target" list="allseries" placeholder="${label}" aria-label="${label}" autocomplete="off" required style="flex:1">`;
+  const others = db.series.filter(x => x.id !== s.id).map(x => x.title).sort((a, b) => a.localeCompare(b, "es"));
+  return `<div class="panel"><datalist id="allseries">${others.map(t => `<option value="${esc(t)}">`).join("")}</datalist>
+    <h2>Cambiar el nombre</h2><form class="row" data-fix="rename" data-id="${s.id}"><input name="title" value="${esc(s.title)}" aria-label="Nombre" required style="flex:1"><button>Guardar</button></form>
+    <h2>Mover tomos a otro manga</h2><form data-fix="move" data-id="${s.id}">${vols.map(v => `<label class="row"><input type="checkbox" name="v" value="${v.id}" style="min-height:0;width:22px;height:22px"><span style="flex:1">${esc(v.title || "Tomo " + (v.number ?? ""))}</span></label>`).join("")}
+      <p class="small">Elige un manga o escribe el nombre de uno nuevo.</p><div class="row">${field("move", "Manga de destino")}<button>Mover</button></div></form>
+    <h2>Unir con otro manga</h2><p class="small">Para cuando sale repetido. Este desaparece y todo pasa al que elijas.</p>
+    <form class="row" data-fix="merge" data-id="${s.id}">${field("merge", "Manga que se queda")}<button>Unir</button></form></div>`;
+}
+
+async function applyFix(form) {
+  const id = +form.dataset.id, kind = form.dataset.fix, data = new FormData(form);
+  const s = db.series.find(x => x.id === id);
+  let dest = id;
+  if (kind === "rename") {
+    await call("/rest/v1/rpc/fix_rename", {method: "POST", body: {p_series: id, p_title: data.get("title")}});
+  } else {
+    const name = data.get("target").trim();
+    const target = db.series.find(x => x.id !== id && norm(x.title) === norm(name));
+    let ids = data.getAll("v").map(Number);
+    if (kind === "merge") {
+      if (!target) throw new Error("Elige un manga de la lista.");
+      ids = volsOf(id).map(v => v.id);
+      if (!confirm(`«${s.title}» desaparecerá y sus tomos pasarán a «${target.title}». ¿Unir?`)) return;
+    } else {
+      if (!ids.length) throw new Error("Marca los tomos que quieres mover.");
+      if (!confirm(target ? `¿Mover ${ids.length} tomos a «${target.title}»?` : `Se creará el manga «${name}» con ${ids.length} tomos. ¿Continuar?`)) return;
+    }
+    dest = await call("/rest/v1/rpc/fix_move", {method: "POST", body: {p_series: id, p_ids: ids, p_target: target?.id ?? null, p_title: name}});
+  }
+  await load();
+  fix = false; current = null;
+  location.hash = `#/serie/${dest}`;
+}
+
 const views = {
   libreria() {
     const n = sel.type.length + sel.lang.length + sel.tag.length;
@@ -196,7 +232,9 @@ const views = {
     return `<a href="#/libreria">‹ Mi librería</a><h1>${esc(s.title)}</h1>
       <div class="small">${esc([s.author, nameOf("publishers", s.publisher_id)].filter(Boolean).join(" · "))}</div>
       <div class="row">${chip(s.in_library ? "En mi librería" : "Añadir a mi librería", s.in_library, "library", `data-id="${s.id}"`)}
+      <button data-act="fix" aria-expanded="${fix}">Corregir</button>
       <select data-act="type" data-id="${s.id}" aria-label="Tipo">${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
+      ${fix ? fixPanel(s, vols) : ""}
       ${vols.some(x => x.number != null) ? `<form class="row" data-upto="${s.id}"><label for="upto">Tengo hasta el tomo</label>
       <select id="upto" name="n">${[...new Set(vols.filter(x => x.number != null).map(x => x.number))].map(n => `<option>${esc(n)}</option>`).join("")}</select><button>Marcar</button></form>` : ""}
       <strong>Etiquetas de la serie</strong>${tagRow("series_id", s.id)}
@@ -277,6 +315,7 @@ async function toggleLibrary(id) {
 
 const actions = {
   filters: () => { showFilters = !showFilters; },
+  fix: () => { fix = !fix; },
   filter: el => { const k = el.dataset.key, id = +el.dataset.id; sel[k] = sel[k].includes(id) ? sel[k].filter(x => x !== id) : [...sel[k], id]; },
   reload: load, retry: start,
   logout: () => { keep(null); db = null; },
@@ -363,6 +402,7 @@ document.addEventListener("submit", async e => {
   const form = e.target, data = Object.fromEntries(new FormData(form));
   try {
     if (form.id === "login") { await token("password", data); await start(); return; }
+    if (form.dataset.fix) { await applyFix(form); render(); return; }
     if (form.dataset.upto) { await ownUpTo(+form.dataset.upto, +data.n); render(); return; }
     const table = form.dataset.new, name = data.name.trim();
     if (!name || db[table].some(x => norm(x.name) === norm(name))) return;
@@ -370,7 +410,7 @@ document.addEventListener("submit", async e => {
     render();
   } catch (err) { fail(err); }
 });
-addEventListener("hashchange", () => { scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
+addEventListener("hashchange", () => { fix = false; scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
 start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
 </script>
 </body>
