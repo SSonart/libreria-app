@@ -103,6 +103,10 @@ async function sign(paths) {
 const nameOf = (list, id) => db[list].find(x => x.id === id)?.name || "";
 const special = v => /edici[oó]n (especial|limitada|coleccionista)|\((especial|limitada|coleccionista)/i.test(v.title || "");
 const volsOf = id => db.volumes.filter(v => v.series_id === id).sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || special(a) - special(b));
+// Un manga está en la librería si se tiene alguno de sus tomos.
+const inLibrary = s => db.volumes.some(v => v.series_id === s.id && v.owned);
+// "Seguir" (columna in_library): ver sus salidas sin tener ningún tomo.
+const followChip = s => inLibrary(s) ? "" : chip(s.in_library ? "Siguiendo" : "Seguir", !!s.in_library, "follow", `data-id="${s.id}"`);
 const cover = v => (v.photo_path && photos[v.photo_path]) || (/^https:\/\//.test(v.cover_url || "") ? v.cover_url : "");
 const thumb = src => src ? `<img class="thumb" src="${esc(src)}" alt="" loading="lazy">` : `<div class="thumb"></div>`;
 const marked = (tag, field, id) => db.marks.some(m => m.tag_id === tag && m[field] === id);
@@ -222,7 +226,7 @@ async function prepareBackup() {
   const cell = x => { let t = String(x ?? ""); if (/^[=+\-@]/.test(t)) t = "'" + t; return `"${t.replace(/"/g, '""')}"`; };
   const tagNames = v => db.tags.filter(t => marked(t.id, "volume_id", v.id) || marked(t.id, "series_id", v.series_id)).map(t => t.name).join(", ");
   const rows = [["Manga", "Tomo", "Título", "ISBN", "Tipo", "Idioma", "Lo tengo", "Etiquetas"]];
-  db.series.filter(x => x.in_library).sort((a, b) => a.title.localeCompare(b.title, "es")).forEach(x => volsOf(x.id).forEach(v =>
+  db.series.filter(inLibrary).sort((a, b) => a.title.localeCompare(b.title, "es")).forEach(x => volsOf(x.id).forEach(v =>
     rows.push([x.title, v.number, v.title, v.isbn, nameOf("types", x.type_id), nameOf("languages", v.language_id), v.owned ? "Sí" : "No", tagNames(v)])));
   const day = new Date().toLocaleDateString("sv-SE");
   backup = {
@@ -317,13 +321,13 @@ async function restore(file) {
   lost.forEach((v, i) => volumes.set(v.id, madeVols[i]));
 
   // Lo tuyo: librería, "Tengo", tipo, idioma, nombres anteriores y fotos.
-  const shelved = await setTrue("series", "in_library", old.series.filter(x => x.in_library && series.has(x.id)).map(x => series.get(x.id)));
+  const followed = await setTrue("series", "in_library", old.series.filter(x => x.in_library && series.has(x.id)).map(x => series.get(x.id)));
   const owned = await setTrue("volumes", "owned", old.volumes.filter(v => v.owned && volumes.has(v.id)).map(v => volumes.get(v.id)));
   for (const x of old.series) {
     const now = series.get(x.id), type = ids.types.get(x.type_id);
     const aliases = [...new Set([...(now.aliases || []), ...(x.aliases || [])])];
     const body = {};
-    if (x.in_library && type && type !== now.type_id) body.type_id = type;
+    if (inLibrary(now) && type && type !== now.type_id) body.type_id = type;
     if (aliases.length > (now.aliases || []).length) body.aliases = aliases;
     if (Object.keys(body).length) { await change("series", now.id, body); Object.assign(now, body); }
   }
@@ -353,8 +357,8 @@ async function restore(file) {
   }
   await insert("marks", marks);
   await load();
-  const done = [[madeSeries.length, "mangas creados"], [madeVols.length, "tomos creados"], [shelved, "mangas devueltos a tu librería"],
-    [owned, 'tomos marcados otra vez como "Tengo"'], [marks.length, "etiquetas"], [count, "fotos"]].filter(x => x[0]);
+  const done = [[madeSeries.length, "mangas creados"], [madeVols.length, "tomos creados"], 
+    [owned, 'tomos marcados otra vez como "Tengo"'], [followed, "mangas seguidos"], [marks.length, "etiquetas"], [count, "fotos"]].filter(x => x[0]);
   alert(done.length ? "Copia restaurada. Recuperado:\n" + done.map(x => `• ${x[0]} ${x[1]}`).join("\n") : "No faltaba nada: todo lo de la copia ya estaba.");
 }
 
@@ -370,7 +374,7 @@ function backupPanel() {
 const views = {
   libreria() {
     const n = sel.type.length + sel.lang.length + sel.tag.length;
-    const list = db.series.filter(s => s.in_library
+    const list = db.series.filter(s => inLibrary(s)
       && (!sel.type.length || sel.type.includes(s.type_id))
       && (!sel.lang.length || volsOf(s.id).some(v => sel.lang.includes(v.language_id)))
       && sel.tag.every(t => tagsOfSeries(s).some(x => x.id === t)))
@@ -378,7 +382,7 @@ const views = {
     const group = (title, key, items, table, label) => `<strong>${title}</strong><div class="row">${items.map(x => chip(x.name, sel[key].includes(x.id), "filter", `data-key="${key}" data-id="${x.id}"`)).join("")}</div>${table ? newBox(table, label) : ""}`;
     return `<h1>Mi librería</h1><div class="row"><button data-act="filters">Filtros${n ? ` (${n})` : ""}</button><button data-act="reload">Recargar</button></div>
       ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types, "types", "Nuevo tipo")}${group("Idioma", "lang", db.languages, "languages", "Nuevo idioma")}${group("Etiquetas", "tag", db.tags)}</div>` : ""}
-      ${list.map(s => seriesCard(s)).join("") || `<p>${n ? "Nada con estos filtros." : "Aún no tienes series. Añádelas desde Buscar."}</p>`}`;
+      ${list.map(s => seriesCard(s)).join("") || `<p>${n ? "Nada con estos filtros." : "Aún no tienes mangas. Búscalos y marca los tomos que tengas."}</p>`}`;
   },
 
   serie(id) {
@@ -389,7 +393,7 @@ const views = {
     const tagRow = (field, target) => `<div class="row">${db.tags.map(t => chip(t.name, marked(t.id, field, target), "mark", `data-id="${t.id}" data-field="${field}" data-target="${target}"`)).join("")}</div>`;
     return `<a href="#/libreria">‹ Mi librería</a><h1>${esc(s.title)}</h1>
       <div class="small">${esc([s.author, nameOf("publishers", s.publisher_id)].filter(Boolean).join(" · "))}</div>
-      <div class="row">${chip(s.in_library ? "En mi librería" : "Añadir a mi librería", s.in_library, "library", `data-id="${s.id}"`)}
+      <div class="row"><span class="small">${inLibrary(s) ? "✓ En mi librería" : "No tienes ningún tomo"}</span>${followChip(s)}
       <button data-act="fix" aria-expanded="${fix}">Corregir</button>
       <select data-act="type" data-id="${s.id}" aria-label="Tipo">${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
       ${fix ? fixPanel(s, vols) : ""}
@@ -412,7 +416,7 @@ const views = {
     const now = new Date(), pad = n => String(n).padStart(2, "0");
     const month = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`, today = `${month}-${pad(now.getDate())}`;
     const list = db.volumes.filter(v => v.release_date && v.release_date >= (v.date_status === "prevista" ? month + "-01" : today))
-      .filter(v => allReleases || db.series.find(s => s.id === v.series_id)?.in_library)
+      .filter(v => allReleases || (x => x && (x.in_library || inLibrary(x)))(db.series.find(s => s.id === v.series_id)))
       .sort((a, b) => a.release_date.localeCompare(b.release_date) || String(a.title).localeCompare(String(b.title), "es"));
     let last = "", html = "";
     for (const v of list) {
@@ -438,7 +442,7 @@ function results() {
   const q = norm(query.trim());
   const list = db.series.filter(s => !q || norm(s.title + " " + (s.author || "")).includes(q) || volsOf(s.id).some(v => v.isbn?.includes(q.replace(/-/g, ""))))
     .sort((a, b) => a.title.localeCompare(b.title, "es")).slice(0, 40);
-  return `<p class="small">${q ? "" : "Primeras 40 series"}</p>` + (list.map(s => seriesCard(s, s.in_library ? `<div class="small">Ya en tu librería</div>` : `<button data-act="library" data-id="${s.id}">Añadir a mi librería</button>`)).join("") || "<p>Sin resultados.</p>");
+  return `<p class="small">${q ? "" : "Primeras 40 series"}</p>` + (list.map(s => seriesCard(s, inLibrary(s) ? `<div class="small">Ya en tu librería</div>` : followChip(s))).join("") || "<p>Sin resultados.</p>");
 }
 
 function menu(open) { $("bubble").hidden = !open; $("gear").setAttribute("aria-expanded", open); }
@@ -466,21 +470,20 @@ async function start() {
   } catch (e) { fail(e); if (session) $("app").innerHTML = `<button data-act="retry">Reintentar</button> <button data-act="logout">Salir</button>`; }
 }
 
-async function toggleLibrary(id) {
-  const s = db.series.find(x => x.id === id);
-  await change("series", id, {in_library: !s.in_library}); s.in_library = !s.in_library;
-}
 
 const actions = {
   filters: () => { showFilters = !showFilters; },
   fix: () => { fix = !fix; },
+  async follow(el) {
+    const s = db.series.find(x => x.id === +el.dataset.id);
+    await change("series", s.id, {in_library: !s.in_library}); s.in_library = !s.in_library;
+  },
   backup: prepareBackup, savefull: () => saveFile(backup.full), savelist: () => saveFile(backup.list),
   filter: el => { const k = el.dataset.key, id = +el.dataset.id; sel[k] = sel[k].includes(id) ? sel[k].filter(x => x !== id) : [...sel[k], id]; },
   reload: load, retry: start,
   logout: () => { keep(null); db = null; backup = null; },
   pick: el => { current = +el.dataset.id; },
   mine: () => { allReleases = false; }, everything: () => { allReleases = true; },
-  library: el => toggleLibrary(+el.dataset.id),
   async updatenow() { await rpc("update_now"); await refreshSync(); },
   addtime: () => {
     const times = sync.settings.run_times.map(t => t.slice(0, 5));
@@ -490,7 +493,6 @@ const actions = {
   async own(el) {
     const v = db.volumes.find(x => x.id === +el.dataset.id);
     await change("volumes", v.id, {owned: !v.owned}); v.owned = !v.owned;
-    if (v.owned && !db.series.find(s => s.id === v.series_id).in_library) await toggleLibrary(v.series_id);
   },
   async mark(el) {
     const tag = +el.dataset.id, field = el.dataset.field, target = +el.dataset.target;
@@ -515,7 +517,6 @@ async function ownUpTo(id, n) {
   if (!list.length || !confirm(`¿Marcar como "Tengo" ${list.length} tomos, hasta el ${n}?`)) return;
   await call(`/rest/v1/volumes?id=in.(${list.map(v => v.id).join(",")})`, {method: "PATCH", body: {owned: true}});
   list.forEach(v => v.owned = true);
-  if (!db.series.find(s => s.id === id).in_library) await toggleLibrary(id);
 }
 
 async function upload(input) {
