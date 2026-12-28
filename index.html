@@ -51,7 +51,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const norm = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 let session = JSON.parse(localStorage.getItem("session") || "null");
-let fix = false, sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
+let backup = null, fix = false, sync = null, poll = null, db, photos = {}, sel = {type: [], lang: [], tag: []}, showFilters = false, current = null, allReleases = false, query = "";
 
 function fail(e) { $("msg").textContent = e.message || e; $("msg").style.display = "block"; }
 function keep(s) { session = s; s ? localStorage.setItem("session", JSON.stringify(s)) : localStorage.removeItem("session"); }
@@ -209,6 +209,47 @@ async function applyFix(form) {
   location.hash = `#/serie/${dest}`;
 }
 
+// Copia de seguridad: primero se prepara y luego se guarda (iPhone exige un toque directo).
+async function prepareBackup() {
+  await load();
+  const fotos = {};
+  for (const path of db.volumes.map(v => v.photo_path).filter(Boolean)) {
+    const r = await fetch(photos[path]);
+    if (!r.ok) throw new Error("No se pudo descargar una de tus fotos. Vuelve a intentarlo.");
+    const blob = await r.blob();
+    fotos[path] = await new Promise(done => { const f = new FileReader(); f.onload = () => done(f.result); f.readAsDataURL(blob); });
+  }
+  const cell = x => { let t = String(x ?? ""); if (/^[=+\-@]/.test(t)) t = "'" + t; return `"${t.replace(/"/g, '""')}"`; };
+  const tagNames = v => db.tags.filter(t => marked(t.id, "volume_id", v.id) || marked(t.id, "series_id", v.series_id)).map(t => t.name).join(", ");
+  const rows = [["Manga", "Tomo", "Título", "ISBN", "Tipo", "Idioma", "Lo tengo", "Etiquetas"]];
+  db.series.filter(x => x.in_library).sort((a, b) => a.title.localeCompare(b.title, "es")).forEach(x => volsOf(x.id).forEach(v =>
+    rows.push([x.title, v.number, v.title, v.isbn, nameOf("types", x.type_id), nameOf("languages", v.language_id), v.owned ? "Sí" : "No", tagNames(v)])));
+  const day = new Date().toLocaleDateString("sv-SE");
+  backup = {
+    full: new File([JSON.stringify({fecha: day, ...db, fotos})], `libreria-copia-${day}.json`, {type: "application/json"}),
+    list: new File(["\ufeff" + rows.map(r => r.map(cell).join(";")).join("\r\n")], `libreria-lista-${day}.csv`, {type: "text/csv"})
+  };
+}
+
+async function saveFile(file) {
+  // En iPhone y iPad se usa el menú de compartir ("Guardar en Archivos").
+  if (matchMedia("(pointer: coarse)").matches && navigator.canShare?.({files: [file]})) {
+    try { await navigator.share({files: [file]}); } catch (e) { if (e.name === "AbortError") return; throw e; }
+  } else {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+  if (file.name.endsWith(".json")) localStorage.setItem("lastBackup", new Date().toISOString());
+}
+
+function backupPanel() {
+  const last = localStorage.getItem("lastBackup");
+  return `<div class="panel"><p class="small">${last ? "Última copia guardada en este dispositivo: " + when(last) : "Aún no has guardado ninguna copia en este dispositivo."}</p>
+    ${backup ? `<div class="row"><button class="main" data-act="savefull">Guardar copia completa</button><button data-act="savelist">Guardar lista para Excel</button></div>`
+      : `<button data-act="backup">Preparar copia</button>`}</div>`;
+}
+
 const views = {
   libreria() {
     const n = sel.type.length + sel.lang.length + sel.tag.length;
@@ -270,7 +311,7 @@ const views = {
   },
 
   ajustes() {
-    return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
+    return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Copia de seguridad</h2>${backupPanel()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
       ${db.tags.map(t => `<div class="card" style="justify-content:space-between;align-items:center"><strong>${esc(t.name)}</strong>${chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`)}</div>`).join("")}
       <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`;
   }
@@ -316,9 +357,10 @@ async function toggleLibrary(id) {
 const actions = {
   filters: () => { showFilters = !showFilters; },
   fix: () => { fix = !fix; },
+  backup: prepareBackup, savefull: () => saveFile(backup.full), savelist: () => saveFile(backup.list),
   filter: el => { const k = el.dataset.key, id = +el.dataset.id; sel[k] = sel[k].includes(id) ? sel[k].filter(x => x !== id) : [...sel[k], id]; },
   reload: load, retry: start,
-  logout: () => { keep(null); db = null; },
+  logout: () => { keep(null); db = null; backup = null; },
   pick: el => { current = +el.dataset.id; },
   mine: () => { allReleases = false; }, everything: () => { allReleases = true; },
   library: el => toggleLibrary(+el.dataset.id),
@@ -401,7 +443,7 @@ document.addEventListener("submit", async e => {
   e.preventDefault(); $("msg").style.display = "none";
   const form = e.target, data = Object.fromEntries(new FormData(form));
   try {
-    if (form.id === "login") { await token("password", data); await start(); return; }
+    if (form.id === "login") { await token("password", data); await start(); if (location.hash === "#/ajustes" && db) refreshSync(); return; }
     if (form.dataset.fix) { await applyFix(form); render(); return; }
     if (form.dataset.upto) { await ownUpTo(+form.dataset.upto, +data.n); render(); return; }
     const table = form.dataset.new, name = data.name.trim();
@@ -410,7 +452,7 @@ document.addEventListener("submit", async e => {
     render();
   } catch (err) { fail(err); }
 });
-addEventListener("hashchange", () => { fix = false; scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
+addEventListener("hashchange", () => { fix = false; backup = null; scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
 start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
 </script>
 </body>
