@@ -35,6 +35,9 @@ nav a{padding:16px}
 #bubble::before{content:"";position:absolute;top:-7px;right:15px;width:12px;height:12px;background:#fff;border:solid #9a9ca3;border-width:1px 0 0 1px;transform:rotate(45deg)}
 #bubble a,#bubble button{position:relative;display:block;width:100%;text-align:left;border:0;background:none;color:#17181c;padding:11px 12px;min-height:44px}
 h1{padding-right:56px}
+#searchbar{position:sticky;top:0;background:#f6f6f3;padding:env(safe-area-inset-top) 0 6px;z-index:1}
+#letters{display:flex;gap:6px;overflow-x:auto;padding-top:8px}
+#letters button{flex:none;min-width:44px}
 #msg{background:#fde8e8;color:#8a1c1c;padding:10px 16px;position:sticky;top:0;display:none}
 </style>
 </head>
@@ -437,8 +440,9 @@ const views = {
   },
 
   buscar() {
-    return `<h1>Buscar</h1><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%"><div id="results">${results()}</div>`;
-  },
+    const letters = ["", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", "#"];
+    return `<h1>Buscar</h1><div id="searchbar"><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%">
+      <div id="letters" role="group" aria-label="Empieza por">${letters.map(l => `<button data-letter="${l}" class="${l === letter ? "on" : ""}" aria-pressed="${l === letter}">${l || "Todas"}</button>`).join("")}</div></div><div id="results">${results()}</div>`;  },
 
   ajustes() {
     return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Copia de seguridad</h2>${backupPanel()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
@@ -447,11 +451,50 @@ const views = {
   }
 };
 
+// Buscar: todos los mangas, cargando de 40 en 40 al bajar.
+const PAGE = 40;
+let letter = "", shown = PAGE, found = [], watcher = null, searchScroll = 0;
+const sortKey = t => norm(t).replace(/^[^a-z0-9]+/, "");
+const initial = t => /^[a-z]/.test(sortKey(t)) ? sortKey(t)[0].toUpperCase() : "#";
+// Con artículo delante, el manga sale en las dos letras: «El verano…» en la E y en la V.
+const keys = t => { const full = sortKey(t), rest = full.replace(/^(el|la|los|las|the)\s+/, ""); return rest && rest !== full ? [full, rest] : [full]; };
+// La clave con la que se ordena dentro de la letra elegida, o undefined si no entra.
+const keyFor = t => letter ? keys(t).find(k => initial(k) === letter) : sortKey(t);
+const searchCard = s => seriesCard(s, inLibrary(s) ? `<div class="small">Ya en tu librería</div>` : followChip(s));
+
 function results() {
-  const q = norm(query.trim());
-  const list = db.series.filter(s => !q || norm(s.title + " " + (s.author || "")).includes(q) || volsOf(s.id).some(v => v.isbn?.includes(q.replace(/-/g, ""))))
-    .sort((a, b) => a.title.localeCompare(b.title, "es")).slice(0, 40);
-  return `<p class="small">${q ? "" : "Primeras 40 series"}</p>` + (list.map(s => seriesCard(s, inLibrary(s) ? `<div class="small">Ya en tu librería</div>` : followChip(s))).join("") || "<p>Sin resultados.</p>");
+  const q = norm(query.trim()), isbn = /^[\d\s-]{6,}[\dx]?$/.test(q) ? q.replace(/[\s-]/g, "") : "";
+  found = db.series.filter(s => keyFor(s.title) !== undefined
+      && (!q || norm(s.title + " " + (s.author || "")).includes(q) || (isbn && volsOf(s.id).some(v => v.isbn?.replace(/-/g, "").includes(isbn)))))
+    .map(s => [keyFor(s.title), s]).sort((a, b) => a[0].localeCompare(b[0], "es", {numeric: true})).map(x => x[1]);
+  return `<p class="small">${found.length} ${found.length === 1 ? "manga" : "mangas"}</p><div id="cards">${found.slice(0, shown).map(searchCard).join("") || "<p>Sin resultados.</p>"}</div>
+    ${found.length > shown ? `<button id="more" data-act="more" style="width:100%">Ver más</button>` : ""}`;
+}
+
+// Añade la siguiente tanda sin redibujar lo anterior.
+function more() {
+  const next = found.slice(shown, shown + PAGE);
+  shown += next.length;
+  $("cards").insertAdjacentHTML("beforeend", next.map(searchCard).join(""));
+  if (shown >= found.length) $("more")?.remove();
+  watch();
+}
+function watch() {
+  watcher?.disconnect();
+  if (!$("more") || !window.IntersectionObserver) return;
+  watcher = new IntersectionObserver(e => { if (e.some(x => x.isIntersecting) && $("more")) more(); }, {rootMargin: "600px"});
+  watcher.observe($("more"));
+}
+function refreshResults() {
+  shown = PAGE;
+  $("results").innerHTML = results();
+  watch();
+}
+function pickLetter(value) {
+  letter = value;
+  document.querySelectorAll("#letters button").forEach(b => { const on = b.dataset.letter === letter; b.classList.toggle("on", on); b.setAttribute("aria-pressed", on); });
+  refreshResults();
+  scrollTo(0, 0);
 }
 
 function menu(open) { $("bubble").hidden = !open; $("gear").setAttribute("aria-expanded", open); }
@@ -466,7 +509,10 @@ function render() {
   }
   if (!db) return;
   const [, view = "libreria", id] = location.hash.split("/");
+  const strip = $("letters")?.scrollLeft || 0;
   $("app").innerHTML = (views[view] || views.libreria)(Number(id));
+  if ($("letters")) $("letters").scrollLeft = strip;
+  watch();
 }
 
 async function start() {
@@ -550,7 +596,7 @@ document.addEventListener("click", async e => {
   const el = e.target.closest("[data-act]");
   if (!el) return;
   if (el.dataset.act === "goto") { current = +el.dataset.id; return; }
-  if (el.tagName !== "BUTTON") return;
+  if (el.tagName !== "BUTTON" || el.id === "more") return;
   $("msg").style.display = "none"; el.disabled = true;
   try { await actions[el.dataset.act](el); render(); } catch (err) { fail(err); el.disabled = false; }
 });
@@ -570,7 +616,12 @@ document.addEventListener("change", async e => {
     render();
   } catch (err) { fail(err); }
 });
-document.addEventListener("input", e => { if (e.target.id === "q") { query = e.target.value; $("results").innerHTML = results(); } });
+document.addEventListener("input", e => { if (e.target.id === "q") { query = e.target.value; refreshResults(); } });
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-letter]");
+  if (b) pickLetter(b.dataset.letter);
+  if (e.target.closest("#more")) more();
+});
 document.addEventListener("submit", async e => {
   e.preventDefault(); $("msg").style.display = "none";
   const form = e.target, data = Object.fromEntries(new FormData(form));
@@ -584,7 +635,10 @@ document.addEventListener("submit", async e => {
     render();
   } catch (err) { fail(err); }
 });
-addEventListener("hashchange", () => { fix = false; backup = null; scrollTo(0, 0); render(); if (location.hash === "#/ajustes" && db) refreshSync(); });
+addEventListener("hashchange", e => {
+  if (e.oldURL.endsWith("#/buscar")) searchScroll = scrollY;
+  const back = location.hash === "#/buscar" && e.oldURL.includes("#/serie/");
+  fix = false; backup = null; scrollTo(0, 0); render(); if (back) scrollTo(0, searchScroll); if (location.hash === "#/ajustes" && db) refreshSync(); });
 start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
 </script>
 </body>
