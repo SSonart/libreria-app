@@ -38,6 +38,7 @@ h1{padding-right:56px}
 #searchbar{position:sticky;top:0;background:#f6f6f3;padding:env(safe-area-inset-top) 0 6px;z-index:1}
 #letters{display:flex;gap:6px;overflow-x:auto;padding-top:8px}
 #letters button{flex:none;min-width:44px}
+.options button{display:block;width:100%;text-align:left;margin-top:4px;padding:8px 12px}
 #msg{background:#fde8e8;color:#8a1c1c;padding:10px 16px;position:sticky;top:0;display:none}
 </style>
 </head>
@@ -127,11 +128,19 @@ const chip = (label, on, act, data) => `<button class="${on ? "on" : ""}" aria-p
 const newBox = (table, label) => `<form class="row" data-new="${table}"><input name="name" placeholder="${label}" aria-label="${label}" required><button>Añadir</button></form>`;
 const date = v => v.release_date ? (v.date_status === "prevista" ? "Previsto" : new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {day: "numeric", month: "long"})) : "Sin fecha";
 
+// Todavía no ha salido. De las fechas previstas solo se sabe el mes.
+function upcoming(v) {
+  if (v.owned || !v.release_date) return false;
+  const today = new Date().toLocaleDateString("sv-SE");
+  return v.date_status === "prevista" ? v.release_date >= today.slice(0, 7) + "-01" : v.release_date > today;
+}
+const shortDate = v => new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", v.date_status === "prevista" ? {month: "short", year: "numeric"} : {day: "numeric", month: "short"});
+
 function seriesCard(s, extra = "") {
-  const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length;
+  const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length, coming = vols.filter(upcoming).length;
   const img = cover(vols.find(v => cover(v)) || {});
   return `<div class="card"><a href="#/serie/${s.id}">${thumb(img)}</a><div><a href="#/serie/${s.id}"><strong>${esc(s.title)}</strong></a>
-    <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length} tomos</div>
+    <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length - coming} tomos${coming ? ` · ${coming} por salir` : ""}</div>
     <div class="small">${esc(tagsOfSeries(s).map(t => t.name).join(" · "))}</div>${extra}</div></div>`;
 }
 
@@ -190,14 +199,24 @@ async function saveTimes(times) {
 }
 
 function fixPanel(s, vols) {
-  const field = (id, label) => `<input name="target" list="allseries" placeholder="${label}" aria-label="${label}" autocomplete="off" required style="flex:1">`;
-  const others = db.series.filter(x => x.id !== s.id).map(x => x.title).sort((a, b) => a.localeCompare(b, "es"));
-  return `<div class="panel"><datalist id="allseries">${others.map(t => `<option value="${esc(t)}">`).join("")}</datalist>
+  const field = label => `<div style="flex:1;min-width:200px"><input name="target" data-suggest placeholder="${label}" aria-label="${label}" autocomplete="off" required style="width:100%"><div class="options"></div></div>`;
+  return `<div class="panel">
     <h2>Cambiar el nombre</h2><form class="row" data-fix="rename" data-id="${s.id}"><input name="title" value="${esc(s.title)}" aria-label="Nombre" required style="flex:1"><button>Guardar</button></form>
     <h2>Mover tomos a otro manga</h2><form data-fix="move" data-id="${s.id}">${vols.map(v => `<label class="row"><input type="checkbox" name="v" value="${v.id}" style="min-height:0;width:22px;height:22px"><span style="flex:1">${esc(v.title || "Tomo " + (v.number ?? ""))}</span></label>`).join("")}
-      <p class="small">Elige un manga o escribe el nombre de uno nuevo.</p><div class="row">${field("move", "Manga de destino")}<button>Mover</button></div></form>
+      <p class="small">Elige un manga o escribe el nombre de uno nuevo.</p><div class="row">${field("Manga de destino")}<button>Mover</button></div></form>
     <h2>Unir con otro manga</h2><p class="small">Para cuando sale repetido. Este desaparece y todo pasa al que elijas.</p>
-    <form class="row" data-fix="merge" data-id="${s.id}">${field("merge", "Manga que se queda")}<button>Unir</button></form></div>`;
+    <form class="row" data-fix="merge" data-id="${s.id}">${field("Manga que se queda")}<button>Unir</button></form></div>`;
+}
+
+// Sugerencias de mangas que ya existen mientras se escribe.
+function suggest(input) {
+  delete input.dataset.chosen;
+  const clean = t => norm(t).replace(/[^a-z0-9]+/g, " ").trim();
+  const q = clean(input.value), self = +input.form.dataset.id, words = q.split(" ");
+  const list = !q ? [] : db.series.filter(s => s.id !== self && words.every(w => clean(s.title).includes(w)))
+    .sort((a, b) => clean(b.title).startsWith(q) - clean(a.title).startsWith(q) || a.title.localeCompare(b.title, "es", {numeric: true}));
+  input.nextElementSibling.innerHTML = list.slice(0, 8).map(s => `<button type="button" data-pick="${s.id}">${esc(s.title)}<span class="small"> · ${esc(nameOf("publishers", s.publisher_id))} · ${volsOf(s.id).length} tomos</span></button>`).join("")
+    + (list.length > 8 ? `<p class="small">Hay ${list.length - 8} más: sigue escribiendo.</p>` : "");
 }
 
 async function applyFix(form) {
@@ -208,7 +227,8 @@ async function applyFix(form) {
     await call("/rest/v1/rpc/fix_rename", {method: "POST", body: {p_series: id, p_title: data.get("title")}});
   } else {
     const name = data.get("target").trim();
-    const target = db.series.find(x => x.id !== id && norm(x.title) === norm(name));
+    const chosen = +form.querySelector("[name=target]").dataset.chosen;
+    const target = db.series.find(x => x.id === chosen) || db.series.find(x => x.id !== id && norm(x.title) === norm(name));
     let ids = data.getAll("v").map(Number);
     if (kind === "merge") {
       if (!target) throw new Error("Elige un manga de la lista.");
@@ -383,6 +403,9 @@ function backupPanel() {
     <p class="small">Recupera lo que falte sin borrar nada.</p></div>`;
 }
 
+const volGrid = (title, list, v) => list.length ? `<h2>${title}</h2><div class="grid">${list.map(x => `<button class="vol ${x.owned ? "have" : "missing"} ${x === v ? "sel" : ""}" data-act="pick" data-id="${x.id}">
+        <div class="cover">${cover(x) ? `<img src="${esc(cover(x))}" alt="" loading="lazy">` : esc(x.number ?? "★")}</div>${x.number != null ? "Tomo " + esc(x.number) : "Único"}${special(x) ? " especial" : ""} · ${x.owned ? "Tengo" : upcoming(x) ? esc(shortDate(x)) : "Falta"}</button>`).join("")}</div>` : "";
+
 const views = {
   libreria() {
     const n = sel.type.length + sel.lang.length + sel.tag.length;
@@ -409,11 +432,10 @@ const views = {
       <button data-act="fix" aria-expanded="${fix}">Corregir</button>
       <select data-act="type" data-id="${s.id}" aria-label="Tipo">${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
       ${fix ? fixPanel(s, vols) : ""}
-      ${vols.some(x => x.number != null) ? `<form class="row" data-upto="${s.id}"><label for="upto">Tengo hasta el tomo</label>
-      <select id="upto" name="n">${[...new Set(vols.filter(x => x.number != null).map(x => x.number))].map(n => `<option>${esc(n)}</option>`).join("")}</select><button>Marcar</button></form>` : ""}
+      ${vols.some(x => x.number != null && !upcoming(x)) ? `<form class="row" data-upto="${s.id}"><label for="upto">Tengo hasta el tomo</label>
+      <select id="upto" name="n">${[...new Set(vols.filter(x => x.number != null && !upcoming(x)).map(x => x.number))].map(n => `<option>${esc(n)}</option>`).join("")}</select><button>Marcar</button></form>` : ""}
       <strong>Etiquetas de la serie</strong>${tagRow("series_id", s.id)}
-      <div class="grid">${vols.map(x => `<button class="vol ${x.owned ? "have" : "missing"} ${x === v ? "sel" : ""}" data-act="pick" data-id="${x.id}">
-        <div class="cover">${cover(x) ? `<img src="${esc(cover(x))}" alt="" loading="lazy">` : esc(x.number ?? "★")}</div>${x.number != null ? "Tomo " + esc(x.number) : "Único"}${special(x) ? " especial" : ""} · ${x.owned ? "Tengo" : "Falta"}</button>`).join("")}</div>
+      ${volGrid("Ya a la venta", vols.filter(x => !upcoming(x)), v)}${volGrid("Próximamente", vols.filter(upcoming), v)}
       ${v ? `<div class="panel" id="detail"><h2>${esc(v.title || "Tomo")}</h2>
         <div class="small">${date(v)}${v.date_status === "prevista" && v.release_date ? " en " + new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {month: "long", year: "numeric"}) : ""}${v.price ? " · " + Number(v.price).toFixed(2) + " €" : ""}${v.isbn ? " · ISBN " + esc(v.isbn) : ""}</div>
         <p>${esc(v.synopsis || s.synopsis || "")}</p>
@@ -568,7 +590,7 @@ const actions = {
 
 // Las ediciones especiales no se marcan solas: se eligen a mano.
 async function ownUpTo(id, n) {
-  const list = volsOf(id).filter(v => v.number != null && v.number <= n && !v.owned && !special(v));
+  const list = volsOf(id).filter(v => v.number != null && v.number <= n && !v.owned && !special(v) && !upcoming(v));
   if (!list.length || !confirm(`¿Marcar como "Tengo" ${list.length} tomos, hasta el ${n}?`)) return;
   await call(`/rest/v1/volumes?id=in.(${list.map(v => v.id).join(",")})`, {method: "PATCH", body: {owned: true}});
   list.forEach(v => v.owned = true);
@@ -615,6 +637,14 @@ document.addEventListener("change", async e => {
     if (act === "lang") { await change("volumes", +el.dataset.id, {language_id: +el.value}); db.volumes.find(v => v.id === +el.dataset.id).language_id = +el.value; }
     render();
   } catch (err) { fail(err); }
+});
+document.addEventListener("input", e => { if (e.target.dataset.suggest !== undefined) suggest(e.target); });
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-pick]");
+  if (!b) return;
+  const input = b.parentElement.previousElementSibling, s = db.series.find(x => x.id === +b.dataset.pick);
+  input.value = s.title; input.dataset.chosen = s.id;
+  b.parentElement.innerHTML = "";
 });
 document.addEventListener("input", e => { if (e.target.id === "q") { query = e.target.value; refreshResults(); } });
 document.addEventListener("click", e => {
