@@ -157,7 +157,7 @@ async function loadSync() {
 async function refreshSync() {
   clearTimeout(poll);
   await loadSync();
-  if (location.hash === "#/ajustes" && session) {
+  if (location.hash === "#/ajustes/actualizaciones" && session) {
     // No redibujar mientras se está escribiendo una etiqueta.
     if (!document.activeElement?.matches("#app input, #app select")) render();
     if (sync.runs?.[0]?.status === "en curso") poll = setTimeout(refreshSync, 8000);
@@ -414,9 +414,9 @@ const views = {
       && (!sel.lang.length || volsOf(s.id).some(v => sel.lang.includes(v.language_id)))
       && sel.tag.every(t => tagsOfSeries(s).some(x => x.id === t)))
       .sort((a, b) => a.title.localeCompare(b.title, "es"));
-    const group = (title, key, items, table, label) => `<strong>${title}</strong><div class="row">${items.map(x => chip(x.name, sel[key].includes(x.id), "filter", `data-key="${key}" data-id="${x.id}"`)).join("")}</div>${table ? newBox(table, label) : ""}`;
+    const group = (title, key, items) => `<strong>${title}</strong><div class="row">${items.map(x => chip(x.name, sel[key].includes(x.id), "filter", `data-key="${key}" data-id="${x.id}"`)).join("")}</div>`;
     return `<h1>Mi librería</h1><div class="row"><button data-act="filters">Filtros${n ? ` (${n})` : ""}</button><button data-act="reload">Recargar</button></div>
-      ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types, "types", "Nuevo tipo")}${group("Idioma", "lang", db.languages, "languages", "Nuevo idioma")}${group("Etiquetas", "tag", db.tags)}</div>` : ""}
+      ${showFilters ? `<div class="panel">${group("Tipo", "type", db.types)}${group("Idioma", "lang", db.languages)}${group("Etiquetas", "tag", db.tags)}</div>` : ""}
       ${list.map(s => seriesCard(s)).join("") || `<p>${n ? "Nada con estos filtros." : "Aún no tienes mangas. Búscalos y marca los tomos que tengas."}</p>`}`;
   },
 
@@ -430,7 +430,7 @@ const views = {
       <div class="small">${esc([s.author, nameOf("publishers", s.publisher_id)].filter(Boolean).join(" · "))}</div>
       <div class="row"><span class="small">${inLibrary(s) ? "✓ En mi librería" : "No tienes ningún tomo"}</span>${followChip(s)}
       <button data-act="fix" aria-expanded="${fix}">Corregir</button>
-      <select data-act="type" data-id="${s.id}" aria-label="Tipo">${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
+      <select data-act="type" data-id="${s.id}" aria-label="Tipo">${s.type_id ? "" : "<option disabled selected>Sin tipo</option>"}${db.types.map(t => `<option value="${t.id}" ${t.id === s.type_id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></div>
       ${fix ? fixPanel(s, vols) : ""}
       ${vols.some(x => x.number != null && !upcoming(x)) ? `<form class="row" data-upto="${s.id}"><label for="upto">Tengo hasta el tomo</label>
       <select id="upto" name="n">${[...new Set(vols.filter(x => x.number != null && !upcoming(x)).map(x => x.number))].map(n => `<option>${esc(n)}</option>`).join("")}</select><button>Marcar</button></form>` : ""}
@@ -440,7 +440,7 @@ const views = {
         <div class="small">${date(v)}${v.date_status === "prevista" && v.release_date ? " en " + new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", {month: "long", year: "numeric"}) : ""}${v.price ? " · " + Number(v.price).toFixed(2) + " €" : ""}${v.isbn ? " · ISBN " + esc(v.isbn) : ""}</div>
         <p>${esc(v.synopsis || s.synopsis || "")}</p>
         <div class="row">${chip(v.owned ? "Lo tengo" : "Marcar que lo tengo", v.owned, "own", `data-id="${v.id}"`)}
-        <select data-act="lang" data-id="${v.id}" aria-label="Idioma">${db.languages.map(l => `<option value="${l.id}" ${l.id === v.language_id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select></div>
+        <select data-act="lang" data-id="${v.id}" aria-label="Idioma">${v.language_id ? "" : "<option disabled selected>Sin idioma</option>"}${db.languages.map(l => `<option value="${l.id}" ${l.id === v.language_id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select></div>
         <strong>Etiquetas del tomo</strong>${tagRow("volume_id", v.id)}
         <label>Poner mi foto de portada<br><input type="file" accept="image/*" data-act="photo" data-id="${v.id}"></label>
         ${v.photo_path ? `<div class="row"><button data-act="nophoto" data-id="${v.id}">Quitar mi foto</button></div>` : ""}</div>` : ""}`;
@@ -466,12 +466,57 @@ const views = {
     return `<h1>Buscar</h1><div id="searchbar"><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%">
       <div id="letters" role="group" aria-label="Empieza por">${letters.map(l => `<button data-letter="${l}" class="${l === letter ? "on" : ""}" aria-pressed="${l === letter}">${l || "Todas"}</button>`).join("")}</div></div><div id="results">${results()}</div>`;  },
 
-  ajustes() {
-    return `<h1>Ajustes</h1><h2>Actualizaciones</h2>${updates()}<h2>Copia de seguridad</h2>${backupPanel()}<h2>Etiquetas</h2><p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
-      ${db.tags.map(t => `<div class="card" style="justify-content:space-between;align-items:center"><strong>${esc(t.name)}</strong>${chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`)}</div>`).join("")}
-      <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`;
+  ajustes(_, section) {
+    const [title, body] = SECTIONS[section] || [];
+    if (!body) return `<h1>Ajustes</h1>${Object.entries(SECTIONS).map(([key, [name]]) => `<a class="card" href="#/ajustes/${key}" style="justify-content:space-between"><strong>${name}</strong><span>›</span></a>`).join("")}`;
+    return `<a href="#/ajustes">‹ Ajustes</a><h1>${title}</h1>${body()}`;
   }
 };
+
+// Editar listas: etiquetas, tipos e idiomas.
+// «Manga» y «Español» no se tocan: el lector los usa para lo que importa.
+const fixed = {types: "Manga", languages: "Español"};
+const editButtons = (table, x) => x.name === fixed[table] ? "" : `<button data-act="renameitem" data-table="${table}" data-id="${x.id}">Renombrar</button><button data-act="deleteitem" data-table="${table}" data-id="${x.id}">Borrar</button>`;
+const itemCard = (table, x, extra = "") => `<div class="card" style="flex-wrap:wrap;gap:8px;align-items:center"><strong style="flex:1;min-width:120px">${esc(x.name)}</strong>${extra}${editButtons(table, x)}</div>`;
+const SECTIONS = {
+  actualizaciones: ["Actualizaciones", () => updates()],
+  etiquetas: ["Etiquetas", () => `<p class="small">Compartida: la veis los dos. Personal: cada uno marca las suyas.</p>
+      ${db.tags.map(t => itemCard("tags", t, chip(t.shared ? "Compartida" : "Personal", t.shared, "share", `data-id="${t.id}"`))).join("")}
+      <form class="row" data-new="tags"><input name="name" placeholder="Nueva etiqueta" aria-label="Nueva etiqueta" required><select name="shared" aria-label="Quién la ve"><option value="true">Compartida</option><option value="false">Personal</option></select><button>Crear</button></form>`],
+  tipos: ["Tipos e idiomas", () => `<h2>Tipos</h2>${db.types.map(x => itemCard("types", x)).join("")}${newBox("types", "Nuevo tipo")}
+      <h2>Idiomas</h2>${db.languages.map(x => itemCard("languages", x)).join("")}${newBox("languages", "Nuevo idioma")}`],
+  copia: ["Copia de seguridad", () => backupPanel()]
+};
+
+async function renameItem(el) {
+  const table = el.dataset.table, x = db[table].find(y => y.id === +el.dataset.id);
+  const name = prompt("Nuevo nombre", x.name)?.trim();
+  if (!name || name === x.name) return;
+  if (db[table].some(y => y.id !== x.id && norm(y.name) === norm(name))) throw new Error("Ya existe uno con ese nombre.");
+  await change(table, x.id, {name}); x.name = name;
+}
+
+async function deleteItem(el) {
+  const table = el.dataset.table, id = +el.dataset.id, x = db[table].find(y => y.id === id);
+  const gone = () => { db[table] = db[table].filter(y => y.id !== id); Object.keys(sel).forEach(k => sel[k] = []); };
+  if (table === "tags") {
+    if (!confirm(`¿Borrar la etiqueta «${x.name}»? Se quitará de todos los mangas y tomos${x.shared ? "" : ", también de los de la otra persona"}.`)) return;
+    await call(`/rest/v1/tags?id=eq.${id}`, {method: "DELETE"});
+    gone(); db.marks = db.marks.filter(m => m.tag_id !== id);
+    return;
+  }
+  // Los mangas o tomos que lo usan se quedan sin él antes de borrarlo.
+  const uses = table === "types" ? [["series", "type_id"]] : [["volumes", "language_id"], ["series", "default_language_id"]];
+  const count = db[uses[0][0]].filter(r => r[uses[0][1]] === id).length;
+  const what = table === "types" ? "Mangas" : "Tomos";
+  if (!confirm(`¿Borrar «${x.name}»?${count ? ` ${what} que lo usan: ${count}. Se quedarán sin ${table === "types" ? "tipo" : "idioma"}.` : ""}`)) return;
+  for (const [list, column] of uses) {
+    await call(`/rest/v1/${list}?${column}=eq.${id}`, {method: "PATCH", body: {[column]: null}});
+    db[list].forEach(r => { if (r[column] === id) r[column] = null; });
+  }
+  await call(`/rest/v1/${table}?id=eq.${id}`, {method: "DELETE"});
+  gone();
+}
 
 // Buscar: todos los mangas, cargando de 40 en 40 al bajar.
 const PAGE = 40;
@@ -532,7 +577,7 @@ function render() {
   if (!db) return;
   const [, view = "libreria", id] = location.hash.split("/");
   const strip = $("letters")?.scrollLeft || 0;
-  $("app").innerHTML = (views[view] || views.libreria)(Number(id));
+  $("app").innerHTML = (views[view] || views.libreria)(Number(id), id);
   if ($("letters")) $("letters").scrollLeft = strip;
   watch();
 }
@@ -577,6 +622,7 @@ const actions = {
     else await add("marks", {tag_id: tag, [field]: target});
     db.marks = await all("marks");
   },
+  renameitem: renameItem, deleteitem: deleteItem,
   async share(el) {
     const t = db.tags.find(x => x.id === +el.dataset.id);
     await change("tags", t.id, {shared: !t.shared}); t.shared = !t.shared; db.marks = await all("marks");
@@ -656,7 +702,7 @@ document.addEventListener("submit", async e => {
   e.preventDefault(); $("msg").style.display = "none";
   const form = e.target, data = Object.fromEntries(new FormData(form));
   try {
-    if (form.id === "login") { await token("password", data); await start(); if (location.hash === "#/ajustes" && db) refreshSync(); return; }
+    if (form.id === "login") { await token("password", data); await start(); if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); return; }
     if (form.dataset.fix) { await applyFix(form); render(); return; }
     if (form.dataset.upto) { await ownUpTo(+form.dataset.upto, +data.n); render(); return; }
     const table = form.dataset.new, name = data.name.trim();
@@ -668,8 +714,8 @@ document.addEventListener("submit", async e => {
 addEventListener("hashchange", e => {
   if (e.oldURL.endsWith("#/buscar")) searchScroll = scrollY;
   const back = location.hash === "#/buscar" && e.oldURL.includes("#/serie/");
-  fix = false; backup = null; scrollTo(0, 0); render(); if (back) scrollTo(0, searchScroll); if (location.hash === "#/ajustes" && db) refreshSync(); });
-start().then(() => { if (location.hash === "#/ajustes" && db) refreshSync(); });
+  fix = false; backup = null; scrollTo(0, 0); render(); if (back) scrollTo(0, searchScroll); if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); });
+start().then(() => { if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); });
 </script>
 </body>
 </html>
