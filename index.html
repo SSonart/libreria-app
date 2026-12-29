@@ -101,10 +101,19 @@ async function sign(paths) {
 }
 
 const nameOf = (list, id) => db[list].find(x => x.id === id)?.name || "";
-const special = v => /edici[oó]n (especial|limitada|coleccionista)|\((especial|limitada|coleccionista)/i.test(v.title || "");
-const volsOf = id => db.volumes.filter(v => v.series_id === id).sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || special(a) - special(b));
+const special = v => /\((edici[oó]n )?(especial|limitada|coleccionista)/i.test(v.title || "");
+// Índice de tomos por serie: con miles de tomos, buscarlos cada vez va lento.
+let index = null;
+const volsOf = id => {
+  if (!index || index.of !== db.volumes || index.size !== db.volumes.length) {
+    index = {of: db.volumes, size: db.volumes.length, map: new Map()};
+    db.volumes.forEach(v => { if (!index.map.has(v.series_id)) index.map.set(v.series_id, []); index.map.get(v.series_id).push(v); });
+    index.map.forEach(list => list.sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || special(a) - special(b)));
+  }
+  return index.map.get(id) || [];
+};
 // Un manga está en la librería si se tiene alguno de sus tomos.
-const inLibrary = s => db.volumes.some(v => v.series_id === s.id && v.owned);
+const inLibrary = s => volsOf(s.id).some(v => v.owned);
 // "Seguir" (columna in_library): ver sus salidas sin tener ningún tomo.
 const followChip = s => inLibrary(s) ? "" : chip(s.in_library ? "Siguiendo" : "Seguir", !!s.in_library, "follow", `data-id="${s.id}"`);
 const cover = v => (v.photo_path && photos[v.photo_path]) || (/^https:\/\//.test(v.cover_url || "") ? v.cover_url : "");
