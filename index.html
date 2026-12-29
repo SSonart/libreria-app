@@ -39,11 +39,17 @@ h1{padding-right:56px}
 #letters{display:flex;gap:6px;overflow-x:auto;padding-top:8px}
 #letters button{flex:none;min-width:44px}
 .options button{display:block;width:100%;text-align:left;margin-top:4px;padding:8px 12px}
+#scan{position:fixed;inset:0;background:#f6f6f3;z-index:5;overflow:auto;padding:calc(16px + env(safe-area-inset-top)) 16px 24px}
+#reader{max-width:520px}
+.filebutton{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border:1px solid #1f4fa8;border-radius:10px;color:#1f4fa8;background:#fff;cursor:pointer}
+#detail{scroll-margin-top:12px}
 #msg{background:#fde8e8;color:#8a1c1c;padding:10px 16px;position:sticky;top:0;display:none}
 </style>
 </head>
 <body>
 <div id="msg" role="alert"></div>
+<div id="scan" hidden><p id="scanmsg" role="status"></p><div id="reader"></div>
+<div class="row"><button data-act="closescan">Cancelar</button><label class="filebutton">Hacer foto del código<input type="file" accept="image/*" capture="environment" data-act="scanphoto" hidden></label></div></div>
 <div id="menu" hidden><button id="gear" aria-label="Menú" aria-expanded="false" aria-controls="bubble">⚙</button>
 <div id="bubble" hidden><a href="#/ajustes">Ajustes</a><button data-act="logout">Salir</button></div></div>
 <main id="app">Cargando…</main>
@@ -313,6 +319,7 @@ async function restore(file) {
       ids[table].set(x.id, now.id);
     }
   }
+  for (const x of old.publishers) if (!db.publishers.some(y => y.name === x.name)) await insert("publishers", [{name: x.name}]);
   const publisher = new Map(old.publishers.map(x => [x.id, db.publishers.find(y => y.name === x.name)?.id ?? null]));
 
   // Series: por nombre (o nombre anterior) y, si no, por el ISBN de alguno de sus tomos.
@@ -406,7 +413,189 @@ function backupPanel() {
 const volGrid = (title, list, v) => list.length ? `<h2>${title}</h2><div class="grid">${list.map(x => `<button class="vol ${x.owned ? "have" : "missing"} ${x === v ? "sel" : ""}" data-act="pick" data-id="${x.id}">
         <div class="cover">${cover(x) ? `<img src="${esc(cover(x))}" alt="" loading="lazy">` : esc(x.number ?? "★")}</div>${x.number != null ? "Tomo " + esc(x.number) : "Único"}${special(x) ? " especial" : ""} · ${x.owned ? "Tengo" : upcoming(x) ? esc(shortDate(x)) : "Falta"}</button>`).join("")}</div>` : "";
 
+// --- Añadir a mano y escanear ---------------------------------------------
+const digits = t => String(t || "").replace(/[^0-9xX]/g, "").toUpperCase();
+const byIsbn = code => db.volumes.find(v => v.isbn && digits(v.isbn) === code);
+let draft = "";  // ISBN con el que se abre el formulario
+
+function openVolume(v) {
+  current = v.id;
+  const hash = `#/serie/${v.series_id}`;
+  if (location.hash === hash) render(); else location.hash = hash;
+  setTimeout(() => $("detail")?.scrollIntoView({block: "start"}), 50);
+}
+
+let scanner = null, scanning = false;
+function loadScanner() {
+  if (window.Html5Qrcode) return Promise.resolve();
+  return new Promise((ok, no) => {
+    const tag = document.createElement("script");
+    tag.src = "https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js";
+    tag.onload = ok;
+    tag.onerror = () => { tag.remove(); no(new Error("No se pudo cargar el lector de códigos. Revisa la conexión.")); };
+    document.head.append(tag);
+  });
+}
+async function closeScanner() {
+  scanning = false;
+  $("scan").hidden = true;
+  const s = scanner; scanner = null;
+  if (s) { try { await s.stop(); } catch {} try { s.clear(); } catch {} }
+}
+const newReader = () => new Html5Qrcode("reader", {formatsToSupport: [Html5QrcodeSupportedFormats.EAN_13], verbose: false});
+
+async function openScanner() {
+  await loadScanner();
+  await closeScanner();
+  scanning = true;
+  $("scan").hidden = false;
+  $("scanmsg").textContent = "Enfoca el código de barras, el que empieza por 978 o 979.";
+  const s = scanner = newReader();
+  try {
+    await s.start({facingMode: "environment"}, {fps: 10, qrbox: (w, h) => ({width: Math.round(w * .85), height: Math.round(Math.min(h, w) * .4)})}, scanned, () => {});
+    if (scanner !== s) await s.stop();  // se canceló mientras arrancaba
+  } catch {
+    if (scanner === s) $("scanmsg").textContent = "No se pudo abrir la cámara. Da permiso en el navegador o haz una foto del código.";
+  }
+}
+
+async function scanned(code) {
+  if (!scanning || !/^97[89]\d{10}$/.test(code)) return;
+  await closeScanner();
+  navigator.vibrate?.(80);
+  const v = byIsbn(code) || byIsbn(isbn10(code));
+  if (v) return openVolume(v);
+  if (confirm(`El ISBN ${code} no está en la app. ¿Quieres añadirlo tú?`)) { draft = code; location.hash = "#/nuevo"; if (location.hash === "#/nuevo") render(); }
+}
+function isbn10(code) {
+  if (!code.startsWith("978")) return "";
+  const body = code.slice(3, 12), check = (11 - [...body].reduce((a, d, i) => a + d * (10 - i), 0) % 11) % 11;
+  return body + (check === 10 ? "X" : check);
+}
+async function scanPhoto(input) {
+  const file = input.files[0]; input.value = "";
+  if (!file) return;
+  await closeScanner();
+  scanning = true; $("scan").hidden = false; $("scanmsg").textContent = "Leyendo la foto…";
+  try { await scanned(await newReader().scanFile(file, false)); }
+  catch { $("scanmsg").textContent = "No se ha podido leer el código. Prueba con más luz y más cerca."; }
+}
+
+// Datos del libro por ISBN en catálogos públicos. Si fallan o no lo tienen, se rellena a mano.
+async function findBook(isbn) {
+  const get = async url => { try { const r = await fetch(url, {signal: AbortSignal.timeout?.(8000)}); return r.ok ? await r.json() : null; } catch { return null; } };
+  const [g, o] = await Promise.all([
+    get(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}`),
+    get(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`)]);
+  const a = g?.items?.[0]?.volumeInfo || {}, b = o?.[`ISBN:${isbn}`] || {};
+  const date = a.publishedDate || "";
+  const book = {
+    title: a.title || b.title || "",
+    author: (a.authors || b.authors?.map(x => x.name) || []).join(", "),
+    publisher: a.publisher || b.publishers?.[0]?.name || "",
+    date: /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : "",
+    cover: (b.cover?.large || b.cover?.medium || a.imageLinks?.thumbnail || "").replace(/^http:/, "https:")
+  };
+  return book.title ? book : null;
+}
+
+async function autofill() {
+  const form = $("newbook");
+  if (!form) return;
+  const field = name => form.querySelector(`[name=${name}]`), isbn = digits(field("isbn").value), note = $("lookup");
+  if (isbn.length !== 10 && isbn.length !== 13) return;
+  note.textContent = "Buscando los datos del libro…";
+  const book = await findBook(isbn);
+  if (!form.isConnected || digits(field("isbn").value) !== isbn) return;
+  if (!book) { note.textContent = "No he encontrado los datos de este ISBN. Rellénalos a mano."; return; }
+  // Solo se rellena lo que está vacío.
+  const fill = (name, value) => { if (value && !field(name).value) field(name).value = value; };
+  const split = book.title.match(/^(.*?\S)[\s,:.\-]+(?:vol\.?|volumen|tomo|n\.?[º°o])\s*(\d{1,3})$/i);
+  fill("target", split ? split[1] : book.title);
+  if (split) fill("number", split[2]);
+  fill("author", book.author);
+  fill("date", book.date);
+  if (book.publisher && !field("publisher").value) {
+    const found = db.publishers.find(p => norm(book.publisher).includes(norm(p.name)) || norm(p.name).includes(norm(book.publisher)));
+    field("publisher").value = found ? found.id : "new";
+    if (!found) fill("newpublisher", book.publisher);
+  }
+  if (book.cover.startsWith("https://")) {
+    field("cover").value = book.cover;
+    $("preview").src = book.cover; $("preview").hidden = false;
+  }
+  note.textContent = "He rellenado lo que he encontrado en Google Books y Open Library. Revísalo antes de guardar.";
+}
+
+function newForm() {
+  const option = (list, name) => db[list].map(x => `<option value="${x.id}" ${x.name === name ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+  const line = (label, field) => `<label style="display:block;margin:10px 0">${label}<br>${field}</label>`;
+  return `<a href="#/buscar">‹ Buscar</a><h1>Añadir a mano</h1><form id="newbook">
+    <div style="margin:10px 0">Nombre del manga o libro<br><input name="target" data-suggest aria-label="Nombre del manga o libro" autocomplete="off" required style="width:100%"><div class="options"></div></div>
+    <p class="small">Si ya existe, elígelo de la lista: se le añadirá el tomo y se mantendrán su editorial y su tipo.</p>
+    ${line("Tomo (vacío si es un libro suelto)", `<input name="number" type="number" min="0" step="any" inputmode="decimal">`)}
+    ${line("ISBN", `<input name="isbn" data-act="isbn" inputmode="numeric" value="${esc(draft)}" style="width:100%">`)}
+    <p id="lookup" class="small" role="status">Al escribir el ISBN intentaré rellenar los datos.</p>
+    <img id="preview" class="thumb" alt="Portada encontrada" hidden><input name="cover" type="hidden">
+    ${line("Editorial", `<select name="publisher"><option value="">Sin editorial</option>${option("publishers")}<option value="new">Otra…</option></select>`)}
+    ${line("Nombre de la editorial, si has elegido Otra", `<input name="newpublisher">`)}
+    ${line("Tipo", `<select name="type">${option("types", "Manga")}</select>`)}
+    ${line("Idioma", `<select name="language">${option("languages", "Español")}</select>`)}
+    ${line("Autor", `<input name="author" style="width:100%">`)}
+    ${line("Fecha de publicación", `<input name="date" type="date">`)}
+    ${line("Precio (€)", `<input name="price" type="number" min="0" step="0.01" inputmode="decimal">`)}
+    ${line("Foto de la portada", `<input name="photo" type="file" accept="image/*">`)}
+    <label class="row"><input name="owned" type="checkbox" checked style="min-height:0;width:22px;height:22px">Lo tengo</label>
+    <button class="main">Guardar</button></form>`;
+}
+
+async function saveBook(form) {
+  const data = new FormData(form), text = k => String(data.get(k) || "").trim();
+  const name = text("target"), isbn = digits(text("isbn")), number = text("number") === "" ? null : Number(text("number"));
+  if (!name) throw new Error("Escribe el nombre.");
+  if (text("isbn") && isbn.length !== 10 && isbn.length !== 13) throw new Error("El ISBN debe tener 10 o 13 cifras.");
+  const dup = isbn && byIsbn(isbn);
+  if (dup) { alert("Ese ISBN ya está en la app. Te lo muestro."); return openVolume(dup); }
+  const chosen = +form.querySelector("[name=target]").dataset.chosen;
+  let series = db.series.find(s => s.id === chosen) || db.series.find(s => norm(s.title) === norm(name));
+  const known = series && volsOf(series.id).find(v => v.number === number);
+  if (known && known.isbn && !confirm(`«${series.title}» ya tiene ${number == null ? "un tomo sin número" : "el tomo " + number}. ¿Añadir otra edición?`)) return;
+
+  if (!series) {
+    let publisher = +data.get("publisher") || null;
+    if (data.get("publisher") === "new") {
+      const title = text("newpublisher");
+      if (!title) throw new Error("Escribe el nombre de la editorial.");
+      let found = db.publishers.find(p => norm(p.name) === norm(title));
+      if (!found) { found = await add("publishers", {name: title}); db.publishers.push(found); }
+      publisher = found.id;
+    }
+    series = await add("series", {title: name, author: text("author") || null, publisher_id: publisher,
+      type_id: +data.get("type") || null, default_language_id: +data.get("language") || null});
+    db.series.push(series);
+  }
+  const body = {isbn: isbn || null, language_id: +data.get("language") || null, owned: data.has("owned")};
+  if (text("date")) Object.assign(body, {release_date: text("date"), date_status: "confirmada"});
+  if (text("cover")) body.cover_url = text("cover");
+  if (text("price")) body.price = Number(text("price"));
+  let volume;
+  if (known && !known.isbn) {  // ya estaba apuntado, por ejemplo desde un plan editorial
+    body.owned = body.owned || !!known.owned;
+    if (known.cover_url) delete body.cover_url;
+    await change("volumes", known.id, body);
+    volume = Object.assign(known, body);
+  } else {
+    volume = await add("volumes", {series_id: series.id, number, title: number == null ? series.title : `${series.title}, Vol. ${number}`, ...body});
+    db.volumes.push(volume); index = null;
+  }
+  const photo = form.querySelector("[name=photo]").files[0];
+  draft = "";
+  if (photo) { try { await savePhoto(volume, photo); } catch (e) { fail(new Error("El tomo se ha guardado, pero la foto no: " + e.message)); } }
+  openVolume(volume);
+}
+
 const views = {
+  nuevo: () => newForm(),
   libreria() {
     const n = sel.type.length + sel.lang.length + sel.tag.length;
     const list = db.series.filter(s => inLibrary(s)
@@ -463,8 +652,8 @@ const views = {
 
   buscar() {
     const letters = ["", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ", "#"];
-    return `<h1>Buscar</h1><div id="searchbar"><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="width:100%">
-      <div id="letters" role="group" aria-label="Empieza por">${letters.map(l => `<button data-letter="${l}" class="${l === letter ? "on" : ""}" aria-pressed="${l === letter}">${l || "Todas"}</button>`).join("")}</div></div><div id="results">${results()}</div>`;  },
+    return `<h1>Buscar</h1><div id="searchbar"><div style="display:flex;gap:8px"><input id="q" type="search" placeholder="Título, autor o ISBN" aria-label="Título, autor o ISBN" value="${esc(query)}" style="flex:1;min-width:0"><button data-act="scan">Escanear</button></div>
+      <div id="letters" role="group" aria-label="Empieza por">${letters.map(l => `<button data-letter="${l}" class="${l === letter ? "on" : ""}" aria-pressed="${l === letter}">${l || "Todas"}</button>`).join("")}</div></div><p><a href="#/nuevo" data-new-book>+ Añadir a mano</a></p><div id="results">${results()}</div>`;  },
 
   ajustes(_, section) {
     const [title, body] = SECTIONS[section] || [];
@@ -578,6 +767,7 @@ function render() {
   const [, view = "libreria", id] = location.hash.split("/");
   const strip = $("letters")?.scrollLeft || 0;
   $("app").innerHTML = (views[view] || views.libreria)(Number(id), id);
+  if (view === "nuevo") autofill();
   if ($("letters")) $("letters").scrollLeft = strip;
   watch();
 }
@@ -622,6 +812,7 @@ const actions = {
     else await add("marks", {tag_id: tag, [field]: target});
     db.marks = await all("marks");
   },
+  scan: openScanner, closescan: closeScanner,
   renameitem: renameItem, deleteitem: deleteItem,
   async share(el) {
     const t = db.tags.find(x => x.id === +el.dataset.id);
@@ -644,7 +835,9 @@ async function ownUpTo(id, n) {
 
 async function upload(input) {
   const v = db.volumes.find(x => x.id === +input.dataset.id), file = input.files[0];
-  if (!file) return;
+  if (file) await savePhoto(v, file);
+}
+async function savePhoto(v, file) {
   const img = await createImageBitmap(file, {imageOrientation: "from-image"});
   const k = Math.min(1, 700 / Math.max(img.width, img.height));
   const c = document.createElement("canvas"); c.width = img.width * k; c.height = img.height * k;
@@ -666,12 +859,14 @@ document.addEventListener("click", async e => {
   if (el.dataset.act === "goto") { current = +el.dataset.id; return; }
   if (el.tagName !== "BUTTON" || el.id === "more") return;
   $("msg").style.display = "none"; el.disabled = true;
-  try { await actions[el.dataset.act](el); render(); } catch (err) { fail(err); el.disabled = false; }
+  try { await actions[el.dataset.act](el); if (!/scan/.test(el.dataset.act)) render(); else el.disabled = false; } catch (err) { fail(err); el.disabled = false; }
 });
 document.addEventListener("change", async e => {
   const el = e.target, act = el.dataset.act;
   if (!act) return;
   try {
+    if (act === "isbn") { await autofill(); return; }
+    if (act === "scanphoto") { await scanPhoto(el); return; }
     if (act === "photo") await upload(el);
     if (act === "restore") {
       if (!el.files[0]) return;
@@ -684,6 +879,7 @@ document.addEventListener("change", async e => {
     render();
   } catch (err) { fail(err); }
 });
+document.addEventListener("click", e => { if (e.target.closest("[data-new-book]")) draft = digits(/^[\d\s-]{10,}$/.test(query) ? query : ""); });
 document.addEventListener("input", e => { if (e.target.dataset.suggest !== undefined) suggest(e.target); });
 document.addEventListener("click", e => {
   const b = e.target.closest("[data-pick]");
@@ -703,6 +899,11 @@ document.addEventListener("submit", async e => {
   const form = e.target, data = Object.fromEntries(new FormData(form));
   try {
     if (form.id === "login") { await token("password", data); await start(); if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); return; }
+    if (form.id === "newbook") {
+      const button = form.querySelector("button.main"); button.disabled = true;
+      try { await saveBook(form); } finally { button.disabled = false; }
+      return;
+    }
     if (form.dataset.fix) { await applyFix(form); render(); return; }
     if (form.dataset.upto) { await ownUpTo(+form.dataset.upto, +data.n); render(); return; }
     const table = form.dataset.new, name = data.name.trim();
@@ -714,6 +915,7 @@ document.addEventListener("submit", async e => {
 addEventListener("hashchange", e => {
   if (e.oldURL.endsWith("#/buscar")) searchScroll = scrollY;
   const back = location.hash === "#/buscar" && e.oldURL.includes("#/serie/");
+  closeScanner(); if (!location.hash.startsWith("#/nuevo")) draft = "";
   fix = false; backup = null; scrollTo(0, 0); render(); if (back) scrollTo(0, searchScroll); if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); });
 start().then(() => { if (location.hash === "#/ajustes/actualizaciones" && db) refreshSync(); });
 </script>
