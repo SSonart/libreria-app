@@ -90,17 +90,36 @@ async function call(path, {method = "GET", body, type = "application/json", pref
   return text ? JSON.parse(text) : null;
 }
 
-async function all(table, order = "id") {
-  let rows = [], page;
-  do { page = await call(`/rest/v1/${table}?select=*&order=${order}&limit=1000&offset=${rows.length}`); rows = rows.concat(page); } while (page.length === 1000);
+async function all(table, order = "id", columns = "*") {
+  const get = i => call(`/rest/v1/${table}?select=${columns}&order=${order}&limit=1000&offset=${i * 1000}`);
+  let rows = await get(0), from = 1, last = rows.length;
+  while (last === 1000) {  // con miles de filas, de cinco en cinco a la vez
+    const pages = await Promise.all([0, 1, 2, 3, 4].map(i => get(from + i)));
+    pages.forEach(p => rows = rows.concat(p));
+    from += 5; last = pages[4].length;
+  }
   return rows;
+}
+// Las sinopsis ocupan mucho: no se descargan al abrir, sino al entrar en cada manga.
+const LIGHT = {
+  series: "id,title,author,publisher_id,type_id,default_language_id,in_library,aliases",
+  volumes: "id,series_id,number,title,isbn,language_id,release_date,date_status,date_locked,price,cover_url,photo_path,owned"
+};
+async function synopses(id) {
+  const s = db.series.find(x => x.id === id);
+  if (!s || s.synopsis !== undefined) return;
+  s.synopsis = null;
+  const [[own], vols] = await Promise.all([call(`/rest/v1/series?select=synopsis&id=eq.${id}`), call(`/rest/v1/volumes?select=id,synopsis&series_id=eq.${id}`)]);
+  s.synopsis = own?.synopsis ?? null;
+  vols.forEach(x => { const v = db.volumes.find(y => y.id === x.id); if (v) v.synopsis = x.synopsis; });
+  render();
 }
 const add = async (table, body) => (await call(`/rest/v1/${table}`, {method: "POST", body, prefer: "return=representation"}))[0];
 const change = (table, id, body) => call(`/rest/v1/${table}?id=eq.${id}`, {method: "PATCH", body});
 
 async function load() {
   const [series, volumes, tags, marks, types, languages, publishers] = await Promise.all(
-    ["series", "volumes", "tags", "marks", "types", "languages", "publishers"].map(t => all(t)));
+    ["series", "volumes", "tags", "marks", "types", "languages", "publishers"].map(t => all(t, "id", LIGHT[t])));
   db = {series, volumes, tags, marks, types, languages, publishers};
   const paths = volumes.map(v => v.photo_path).filter(Boolean);
   if (paths.length) await sign(paths);
@@ -267,8 +286,9 @@ async function prepareBackup() {
   db.series.filter(inLibrary).sort((a, b) => a.title.localeCompare(b.title, "es")).forEach(x => volsOf(x.id).forEach(v =>
     rows.push([x.title, v.number, v.title, v.isbn, nameOf("types", x.type_id), nameOf("languages", v.language_id), v.owned ? "Sí" : "No", tagNames(v)])));
   const day = new Date().toLocaleDateString("sv-SE");
+  const [series, volumes] = await Promise.all([all("series"), all("volumes")]);  // con todos los datos
   backup = {
-    full: new File([JSON.stringify({fecha: day, ...db, fotos})], `libreria-copia-${day}.json`, {type: "application/json"}),
+    full: new File([JSON.stringify({fecha: day, ...db, series, volumes, fotos})], `libreria-copia-${day}.json`, {type: "application/json"}),
     list: new File(["\ufeff" + rows.map(r => r.map(cell).join(";")).join("\r\n")], `libreria-lista-${day}.csv`, {type: "text/csv"})
   };
 }
@@ -768,6 +788,7 @@ function render() {
   const strip = $("letters")?.scrollLeft || 0;
   $("app").innerHTML = (views[view] || views.libreria)(Number(id), id);
   if (view === "nuevo") autofill();
+  if (view === "serie") synopses(Number(id)).catch(fail);
   if ($("letters")) $("letters").scrollLeft = strip;
   watch();
 }
