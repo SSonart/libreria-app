@@ -102,8 +102,8 @@ async function all(table, order = "id", columns = "*") {
 }
 // Las sinopsis ocupan mucho: no se descargan al abrir, sino al entrar en cada manga.
 const LIGHT = {
-  series: "id,title,author,publisher_id,type_id,default_language_id,in_library,aliases",
-  volumes: "id,series_id,number,title,isbn,language_id,release_date,date_status,date_locked,price,cover_url,photo_path,owned"
+  series: "id,title,author,publisher_id,type_id,default_language_id,in_library,aliases,muted",
+  volumes: "id,series_id,number,title,isbn,language_id,release_date,date_status,date_locked,price,cover_url,photo_path,owned,hidden"
 };
 async function synopses(id) {
   const s = db.series.find(x => x.id === id);
@@ -136,15 +136,17 @@ let index = null;
 const volsOf = id => {
   if (!index || index.of !== db.volumes || index.size !== db.volumes.length) {
     index = {of: db.volumes, size: db.volumes.length, map: new Map()};
-    db.volumes.forEach(v => { if (!index.map.has(v.series_id)) index.map.set(v.series_id, []); index.map.get(v.series_id).push(v); });
+    db.volumes.forEach(v => { if (v.hidden) return; if (!index.map.has(v.series_id)) index.map.set(v.series_id, []); index.map.get(v.series_id).push(v); });
     index.map.forEach(list => list.sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || special(a) - special(b)));
   }
   return index.map.get(id) || [];
 };
 // Un manga está en la librería si se tiene alguno de sus tomos.
 const inLibrary = s => volsOf(s.id).some(v => v.owned);
-// "Seguir" (columna in_library): ver sus salidas sin tener ningún tomo.
-const followChip = s => inLibrary(s) ? "" : chip(s.in_library ? "Siguiendo" : "Seguir", !!s.in_library, "follow", `data-id="${s.id}"`);
+// Se siguen los mangas de los que tienes algún tomo y los que marques con "Seguir".
+// "muted" guarda que has dejado de seguirlo.
+const following = s => !s.muted && (!!s.in_library || inLibrary(s));
+const followChip = s => chip(following(s) ? "Siguiendo" : "Seguir", following(s), "follow", `data-id="${s.id}"`);
 const cover = v => (v.photo_path && photos[v.photo_path]) || (/^https:\/\//.test(v.cover_url || "") ? v.cover_url : "");
 const thumb = src => src ? `<img class="thumb" src="${esc(src)}" alt="" loading="lazy">` : `<div class="thumb"></div>`;
 const marked = (tag, field, id) => db.marks.some(m => m.tag_id === tag && m[field] === id);
@@ -162,10 +164,10 @@ function upcoming(v) {
 const shortDate = v => new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", v.date_status === "prevista" ? {month: "short", year: "numeric"} : {day: "numeric", month: "short"});
 
 function seriesCard(s, extra = "") {
-  const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length, coming = vols.filter(upcoming).length;
+  const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length, coming = vols.filter(upcoming).length, soon = s.muted ? "" : coming;
   const img = cover(vols.find(v => cover(v)) || {});
   return `<div class="card"><a href="#/serie/${s.id}">${thumb(img)}</a><div><a href="#/serie/${s.id}"><strong>${esc(s.title)}</strong></a>
-    <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length - coming} tomos${coming ? ` · ${coming} por salir` : ""}</div>
+    <div class="small">${esc(nameOf("publishers", s.publisher_id))} · ${owned} de ${vols.length - coming} tomos${soon ? ` · ${soon} por salir` : ""}</div>
     <div class="small">${esc(tagsOfSeries(s).map(t => t.name).join(" · "))}</div>${extra}</div></div>`;
 }
 
@@ -227,10 +229,22 @@ function fixPanel(s, vols) {
   const field = label => `<div style="flex:1;min-width:200px"><input name="target" data-suggest placeholder="${label}" aria-label="${label}" autocomplete="off" required style="width:100%"><div class="options"></div></div>`;
   return `<div class="panel">
     <h2>Cambiar el nombre</h2><form class="row" data-fix="rename" data-id="${s.id}"><input name="title" value="${esc(s.title)}" aria-label="Nombre" required style="flex:1"><button>Guardar</button></form>
-    <h2>Mover tomos a otro manga</h2><form data-fix="move" data-id="${s.id}">${vols.map(v => `<label class="row"><input type="checkbox" name="v" value="${v.id}" style="min-height:0;width:22px;height:22px"><span style="flex:1">${esc(v.title || "Tomo " + (v.number ?? ""))}</span></label>`).join("")}
-      <p class="small">Elige un manga o escribe el nombre de uno nuevo.</p><div class="row">${field("Manga de destino")}<button>Mover</button></div></form>
+    <h2>Mover o quitar tomos</h2><form data-fix="move" data-id="${s.id}">${vols.map(v => `<label class="row"><input type="checkbox" name="v" value="${v.id}" style="min-height:0;width:22px;height:22px"><span style="flex:1">${esc(v.title || "Tomo " + (v.number ?? ""))}</span></label>`).join("")}
+      <div class="row"><button type="button" data-act="hide">Quitar los marcados</button></div><p class="small">Para moverlos, elige un manga o escribe el nombre de uno nuevo.</p><div class="row">${field("Manga de destino")}<button>Mover</button></div></form>
     <h2>Unir con otro manga</h2><p class="small">Para cuando sale repetido. Este desaparece y todo pasa al que elijas.</p>
-    <form class="row" data-fix="merge" data-id="${s.id}">${field("Manga que se queda")}<button>Unir</button></form></div>`;
+    <form class="row" data-fix="merge" data-id="${s.id}">${field("Manga que se queda")}<button>Unir</button></form>${hiddenList(s.id)}</div>`;
+}
+
+// Los tomos quitados no se borran (la actualización los volvería a crear): solo se ocultan.
+const allVols = id => db.volumes.filter(v => v.series_id === id);
+function hiddenList(id) {
+  const list = allVols(id).filter(v => v.hidden);
+  return list.length ? `<h2>Tomos quitados</h2>${list.map(v => `<div class="row"><span style="flex:1">${esc(v.title || "Tomo " + (v.number ?? ""))}</span><button data-act="unhide" data-id="${v.id}">Recuperar</button></div>`).join("")}` : "";
+}
+async function setHidden(ids, hidden) {
+  await call(`/rest/v1/volumes?id=in.(${ids.join(",")})`, {method: "PATCH", body: {hidden}});
+  db.volumes.forEach(v => { if (ids.includes(v.id)) v.hidden = hidden; });
+  index = null;
 }
 
 // Sugerencias de mangas que ya existen mientras se escribe.
@@ -257,10 +271,12 @@ async function applyFix(form) {
     let ids = data.getAll("v").map(Number);
     if (kind === "merge") {
       if (!target) throw new Error("Elige un manga de la lista.");
-      ids = volsOf(id).map(v => v.id);
+      ids = allVols(id).map(v => v.id);
       if (!confirm(`«${s.title}» desaparecerá y sus tomos pasarán a «${target.title}». ¿Unir?`)) return;
     } else {
       if (!ids.length) throw new Error("Marca los tomos que quieres mover.");
+      // Si se mueven todos los que se ven, los quitados van detrás.
+      if (ids.length === volsOf(id).length) ids.push(...allVols(id).filter(v => v.hidden).map(v => v.id));
       if (!confirm(target ? `¿Mover ${ids.length} tomos a «${target.title}»?` : `Se creará el manga «${name}» con ${ids.length} tomos. ¿Continuar?`)) return;
     }
     dest = await call("/rest/v1/rpc/fix_move", {method: "POST", body: {p_series: id, p_ids: ids, p_target: target?.id ?? null, p_title: name}});
@@ -358,7 +374,7 @@ async function restore(file) {
   const madeSeries = await insert("series", missing.map(x => ({
     title: x.title, author: x.author ?? null, synopsis: x.synopsis ?? null, publisher_id: publisher.get(x.publisher_id),
     type_id: ids.types.get(x.type_id) ?? null, default_language_id: ids.languages.get(x.default_language_id) ?? null,
-    in_library: !!x.in_library, aliases: x.aliases || []})));
+    in_library: !!x.in_library, muted: !!x.muted, aliases: x.aliases || []})));
   missing.forEach((x, i) => series.set(x.id, madeSeries[i]));
 
   // Tomos: por ISBN y, si no, por número dentro de su serie.
@@ -376,7 +392,7 @@ async function restore(file) {
     series_id: series.get(v.series_id).id, number: v.number ?? null, title: v.title ?? null, isbn: v.isbn || null,
     language_id: ids.languages.get(v.language_id) ?? null, release_date: v.release_date ?? null, price: v.price ?? null,
     cover_url: v.cover_url ?? null, source_url: v.source_url ?? null, synopsis: v.synopsis ?? null,
-    date_status: v.date_status || "confirmada", date_locked: !!v.date_locked, owned: !!v.owned})));
+    date_status: v.date_status || "confirmada", date_locked: !!v.date_locked, owned: !!v.owned, hidden: !!v.hidden})));
   lost.forEach((v, i) => volumes.set(v.id, madeVols[i]));
 
   // Lo tuyo: librería, "Tengo", tipo, idioma, nombres anteriores y fotos.
@@ -439,6 +455,10 @@ const byIsbn = code => db.volumes.find(v => v.isbn && digits(v.isbn) === code);
 let draft = "";  // ISBN con el que se abre el formulario
 
 function openVolume(v) {
+  if (v.hidden) {  // por ejemplo, al escanear un tomo que habías quitado
+    if (confirm("Este tomo lo quitaste. ¿Recuperarlo?")) return setHidden([v.id], false).then(() => openVolume(v)).catch(fail);
+    return;
+  }
   current = v.id;
   const hash = `#/serie/${v.series_id}`;
   if (location.hash === hash) render(); else location.hash = hash;
@@ -658,8 +678,8 @@ const views = {
   salidas() {
     const now = new Date(), pad = n => String(n).padStart(2, "0");
     const month = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`, today = `${month}-${pad(now.getDate())}`;
-    const list = db.volumes.filter(v => v.release_date && v.release_date >= (v.date_status === "prevista" ? month + "-01" : today))
-      .filter(v => allReleases || (x => x && (x.in_library || inLibrary(x)))(db.series.find(s => s.id === v.series_id)))
+    const list = db.volumes.filter(v => !v.hidden && v.release_date && v.release_date >= (v.date_status === "prevista" ? month + "-01" : today))
+      .filter(v => allReleases || (x => x && following(x))(db.series.find(s => s.id === v.series_id)))
       .sort((a, b) => a.release_date.localeCompare(b.release_date) || String(a.title).localeCompare(String(b.title), "es"));
     let last = "", html = "";
     for (const v of list) {
@@ -807,9 +827,18 @@ async function start() {
 const actions = {
   filters: () => { showFilters = !showFilters; },
   fix: () => { fix = !fix; },
+  async hide() {
+    const ids = [...document.querySelectorAll("[data-fix=move] [name=v]:checked")].map(x => +x.value);
+    if (!ids.length) throw new Error("Marca los tomos que quieres quitar.");
+    if (!confirm(`¿Quitar ${ids.length === 1 ? "1 tomo" : ids.length + " tomos"}? Se quita para los dos. Puedes recuperarlo en Corregir.`)) return;
+    await setHidden(ids, true);
+    current = null;
+  },
+  unhide: el => setHidden([+el.dataset.id], false),
   async follow(el) {
-    const s = db.series.find(x => x.id === +el.dataset.id);
-    await change("series", s.id, {in_library: !s.in_library}); s.in_library = !s.in_library;
+    const s = db.series.find(x => x.id === +el.dataset.id), on = !following(s);
+    const body = {in_library: on, muted: !on};
+    await change("series", s.id, body); Object.assign(s, body);
   },
   backup: prepareBackup, savefull: () => saveFile(backup.full), savelist: () => saveFile(backup.list),
   filter: el => { const k = el.dataset.key, id = +el.dataset.id; sel[k] = sel[k].includes(id) ? sel[k].filter(x => x !== id) : [...sel[k], id]; },
