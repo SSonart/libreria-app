@@ -157,11 +157,12 @@ const date = v => v.release_date ? (v.date_status === "prevista" ? "Previsto" : 
 
 // Todavía no ha salido. De las fechas previstas solo se sabe el mes.
 function upcoming(v) {
-  if (v.owned || !v.release_date) return false;
+  if (v.owned) return false;
+  if (!v.release_date) return v.date_status === "prevista";  // anunciado sin fecha
   const today = new Date().toLocaleDateString("sv-SE");
   return v.date_status === "prevista" ? v.release_date >= today.slice(0, 7) + "-01" : v.release_date > today;
 }
-const shortDate = v => new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", v.date_status === "prevista" ? {month: "short", year: "numeric"} : {day: "numeric", month: "short"});
+const shortDate = v => !v.release_date ? "Sin fecha" : new Date(v.release_date + "T12:00").toLocaleDateString("es-ES", v.date_status === "prevista" ? {month: "short", year: "numeric"} : {day: "numeric", month: "short"});
 
 function seriesCard(s, extra = "") {
   const vols = volsOf(s.id), owned = vols.filter(v => v.owned).length, coming = vols.filter(upcoming).length, soon = s.muted ? "" : coming;
@@ -687,6 +688,10 @@ const views = {
       if (m !== last) { html += `<h2>${m}</h2>`; last = m; }
       html += `<a class="card" href="#/serie/${v.series_id}" data-act="goto" data-id="${v.id}">${thumb(cover(v))}<div><strong>${esc(v.title)}</strong><div class="small">${date(v)}</div></div></a>`;
     }
+    const undated = db.volumes.filter(v => !v.hidden && !v.release_date && upcoming(v))
+      .filter(v => allReleases || (x => x && following(x))(db.series.find(s => s.id === v.series_id)))
+      .sort((a, b) => String(a.title).localeCompare(String(b.title), "es"));
+    if (undated.length) html += "<h2>Sin fecha anunciada</h2>" + undated.map(v => `<a class="card" href="#/serie/${v.series_id}" data-act="goto" data-id="${v.id}">${thumb(cover(v))}<div><strong>${esc(v.title)}</strong><div class="small">${date(v)}</div></div></a>`).join("");
     return `<h1>Próximas salidas</h1><div class="row">${chip("Mis series", !allReleases, "mine", "")}${chip("Todas", allReleases, "everything", "")}</div>${html || "<p>No hay salidas anunciadas.</p>"}`;
   },
 
